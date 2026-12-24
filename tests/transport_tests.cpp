@@ -59,6 +59,9 @@ int main() {
     rejects([&] { parse(3, bad); });
     const char* bad2[] = {"app", "--frames", "0"};
     rejects([&] { parse(3, bad2); });
+    const char* cuda[] = {"app", "--backend", "cuda-nvlink", "--sync", "timeline", "--device-local-only"};
+    check(parse(6, cuda).backend == "cuda-nvlink");
+    check(nvlinkCarried(100, 100) && !nvlinkCarried(0, 100) && !nvlinkCarried(94, 100) && !nvlinkCarried(0, 0));
     unsigned char frame[8] = {255};
     verifyFrame({2, 1}, 1, frame, frame);
     rejects([&] { verifyFrame({2, 1}, 2, frame, frame); });

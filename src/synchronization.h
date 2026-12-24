@@ -3,6 +3,12 @@
 #include <span>
 
 void createSemaphore(const Device&, Semaphore&, bool exportable = false);
+void createTimeline(const Device&, Semaphore&);
+Fd exportTimeline(const Device&, VkSemaphore);
+struct SemaphoreOp {
+    VkSemaphore semaphore{};
+    uint64_t value{}; // Ignored for binary semaphores.
+};
 struct SyncFd {
     Semaphore signal, wait;
     PFN_vkGetSemaphoreFdKHR getFd{};
@@ -23,7 +29,7 @@ class Commands {
     VkCommandBuffer begin();
     void stamp(unsigned) const;
     std::array<double, 2> times() const;
-    void submit(std::span<const VkSemaphore> waits = {}, VkSemaphore done = {});
+    void submit(std::span<const SemaphoreOp> waits = {}, SemaphoreOp done = {});
     VkResult wait() const;
 };
 double tickMs(uint64_t start, uint64_t end, unsigned bits, float period);

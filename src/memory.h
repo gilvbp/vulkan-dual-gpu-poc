@@ -44,11 +44,12 @@ class Resource {
         if (mapped)
             vkUnmapMemory(device, memory);
     }
+    VkExternalMemoryHandleTypeFlagBits handleType = dmaHandle; // For export. Imports are DMA_BUF.
     VkMemoryPropertyFlags exportFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     void makeImage(const Device&, FrameSpec, VkImageUsageFlags, Layout* layout = nullptr, Fd* imported = nullptr);
     void makeBuffer(const Device&, VkDeviceSize, VkBufferUsageFlags, bool host, bool exporting = false,
                     Fd* imported = nullptr, VkDeviceSize size = 0, bool cached = false);
-    Fd exportDma(const Device&) const;
+    Fd exportFd(const Device&) const;
 };
 void download(VkCommandBuffer, VkImage, VkBuffer, FrameSpec, bool host);
 void upload(VkCommandBuffer, VkBuffer, VkImage, FrameSpec);

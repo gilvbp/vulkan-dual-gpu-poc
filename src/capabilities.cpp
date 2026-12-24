@@ -36,14 +36,15 @@ std::vector<Modifier> commonModifiers(const std::vector<Modifier>& b, const std:
     });
     return out;
 }
-static bool external(const VkExternalMemoryProperties& p, bool exporting) {
+static bool external(const VkExternalMemoryProperties& p, bool exporting,
+                     VkExternalMemoryHandleTypeFlagBits handle = dmaHandle) {
     auto f = p.externalMemoryFeatures;
     std::clog << std::format(
         " EXPORTABLE={} IMPORTABLE={} DEDICATED_ONLY={} compatibleHandleTypes={:#x} exportFromImported={:#x}\n",
         bool(f & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT), bool(f & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT),
         bool(f & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT), p.compatibleHandleTypes,
         p.exportFromImportedHandleTypes);
-    return (p.compatibleHandleTypes & dmaHandle) && (f & (exporting ? VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
+    return (p.compatibleHandleTypes & handle) && (f & (exporting ? VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT
                                                                     : VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT));
 }
 
@@ -89,25 +90,30 @@ bool localSupport(const PhysicalGpuInfo& g, FrameSpec s, VkImageUsageFlags usage
                              s.height, usage, int(r), fits(s, result.imageFormatProperties));
     return r == VK_SUCCESS && fits(s, result.imageFormatProperties);
 }
-bool bufferSupport(const PhysicalGpuInfo& g, VkBufferUsageFlags usage, bool exporting) {
-    if (!g.dma())
+bool bufferSupport(const PhysicalGpuInfo& g, VkBufferUsageFlags usage, bool exporting,
+                   VkExternalMemoryHandleTypeFlagBits handle) {
+    if (handle == dmaHandle ? !g.dma() : !g.has(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME))
         return false;
     VkPhysicalDeviceExternalBufferInfo info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO, nullptr, 0,
-                                            usage, dmaHandle};
+                                            usage, handle};
     VkExternalBufferProperties props{VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES};
     vkGetPhysicalDeviceExternalBufferProperties(g.phys, &info, &props);
-    std::clog << std::format("GPU{} DMA_BUF buffer usage={:#x}", g.index, usage);
-    return external(props.externalMemoryProperties, exporting);
+    std::clog << std::format("GPU{} {} buffer usage={:#x}", g.index,
+                             handle == dmaHandle ? "DMA_BUF" : "OPAQUE_FD", usage);
+    return external(props.externalMemoryProperties, exporting, handle);
 }
-static bool semaphore(const PhysicalGpuInfo& g, VkExternalSemaphoreHandleTypeFlagBits type, bool exporting) {
-    VkPhysicalDeviceExternalSemaphoreInfo info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO, nullptr,
+static bool semaphore(const PhysicalGpuInfo& g, VkExternalSemaphoreHandleTypeFlagBits type, bool exporting,
+                      bool timeline = false) {
+    VkSemaphoreTypeCreateInfo kind{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, nullptr, VK_SEMAPHORE_TYPE_TIMELINE, 0};
+    VkPhysicalDeviceExternalSemaphoreInfo info{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+                                               timeline ? &kind : nullptr,
                                                type};
     VkExternalSemaphoreProperties props{VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
     vkGetPhysicalDeviceExternalSemaphoreProperties(g.phys, &info, &props);
     auto f = props.externalSemaphoreFeatures;
     std::clog << std::format(
-        "GPU{} binary {} EXPORTABLE={} IMPORTABLE={} compatible={:#x} exportFromImported={:#x}\n", g.index,
-        type == syncHandle ? "SYNC_FD" : "OPAQUE_FD", bool(f & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT),
+        "GPU{} {} {} EXPORTABLE={} IMPORTABLE={} compatible={:#x} exportFromImported={:#x}\n", g.index,
+        timeline ? "timeline" : "binary", type == syncHandle ? "SYNC_FD" : "OPAQUE_FD", bool(f & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT),
         bool(f & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT), props.compatibleHandleTypes,
         props.exportFromImportedHandleTypes);
     return g.has(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) && (props.compatibleHandleTypes & type) &&
@@ -116,6 +122,10 @@ static bool semaphore(const PhysicalGpuInfo& g, VkExternalSemaphoreHandleTypeFla
 }
 bool syncSupport(const PhysicalGpuInfo& g, bool exporting) {
     return semaphore(g, syncHandle, exporting);
+}
+
+bool timelineSupport(const PhysicalGpuInfo& g) {
+    return g.timeline && semaphore(g, timelineHandle, true, true);
 }
 
 void probe(VkInstance inst, const std::vector<PhysicalGpuInfo>& list, FrameSpec s) {
@@ -155,6 +165,8 @@ void probe(VkInstance inst, const std::vector<PhysicalGpuInfo>& list, FrameSpec 
         std::cout.flush();
         semaphore(g, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT, true);
         syncSupport(g, true);
+        timelineSupport(g);
+        bufferSupport(g, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT);
         bufferSupport(g, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
         bufferSupport(g, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false);
         for (auto f : formats) {

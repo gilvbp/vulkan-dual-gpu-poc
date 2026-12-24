@@ -6,6 +6,19 @@ void createSemaphore(const Device& d, Semaphore& sem, bool exportable) {
     VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, exportable ? &exp : nullptr};
     vkCheck(vkCreateSemaphore(d.vk, &info, nullptr, sem.put(d.vk)), "vkCreateSemaphore binary");
 }
+void createTimeline(const Device& d, Semaphore& sem) {
+    VkExportSemaphoreCreateInfo exp{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO, nullptr, timelineHandle};
+    VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, &exp, VK_SEMAPHORE_TYPE_TIMELINE, 0};
+    VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, &type};
+    vkCheck(vkCreateSemaphore(d.vk, &info, nullptr, sem.put(d.vk)), "vkCreateSemaphore timeline");
+}
+Fd exportTimeline(const Device& d, VkSemaphore sem) {
+    VkSemaphoreGetFdInfoKHR info{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR, nullptr, sem, timelineHandle};
+    int fd = -1;
+    vkCheck(d.proc<PFN_vkGetSemaphoreFdKHR>("vkGetSemaphoreFdKHR")(d.vk, &info, &fd),
+            "vkGetSemaphoreFdKHR timeline");
+    return Fd(fd);
+}
 void SyncFd::init(const Device& b, const Device& a) {
     createSemaphore(b, signal, true);
     createSemaphore(a, wait);
@@ -74,20 +87,20 @@ std::array<double, 2> Commands::times() const {
     auto period = d->gpu.props.limits.timestampPeriod;
     return {tickMs(ticks[0], ticks[1], validBits, period), tickMs(ticks[1], ticks[2], validBits, period)};
 }
-void Commands::submit(std::span<const VkSemaphore> waits, VkSemaphore done) {
+void Commands::submit(std::span<const SemaphoreOp> waits, SemaphoreOp done) {
     vkCheck(vkEndCommandBuffer(cmd), "vkEndCommandBuffer");
     VkCommandBufferSubmitInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cmd, 1};
     constexpr auto all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     std::array<VkSemaphoreSubmitInfo, 2> inputs{};
     for (unsigned i = 0; i < waits.size(); ++i)
-        inputs.at(i) = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, waits[i], 0, all};
-    VkSemaphoreSubmitInfo out{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, done, 0, all};
+        inputs.at(i) = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, waits[i].semaphore, waits[i].value, all};
+    VkSemaphoreSubmitInfo out{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, done.semaphore, done.value, all};
     VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     submit.commandBufferInfoCount = 1;
     submit.pCommandBufferInfos = &cb;
     submit.waitSemaphoreInfoCount = waits.size();
     submit.pWaitSemaphoreInfos = inputs.data();
-    if (done) {
+    if (done.semaphore) {
         submit.signalSemaphoreInfoCount = 1;
         submit.pSignalSemaphoreInfos = &out;
     }

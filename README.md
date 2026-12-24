@@ -1,8 +1,8 @@
 # Vulkan Dual GPU no Linux
 
-A GPU B renderiza um padrão animado. A GPU A importa o frame, copia para uma imagem local e pode apresentá-lo no Wayland. A aplicação cria dois `VkDevice` independentes e mantém três slots em voo. Os quatro caminhos DMA-BUF dispensam a cópia de pixels pela CPU. `host-visible` mantém a referência anterior com dois buffers mapeados e `memcpy`.
+A GPU B renderiza um padrão animado. A GPU A importa o frame, copia para uma imagem local e pode apresentá-lo no Wayland. A aplicação cria dois `VkDevice` independentes e mantém três slots em voo. O backend `cuda-nvlink` copia de VRAM para VRAM pela ponte NVLink. Os quatro caminhos DMA-BUF passam pela RAM e dispensam a cópia de pixels pela CPU. `host-visible` mantém a referência anterior com dois buffers mapeados e `memcpy`.
 
-**Resultado nas duas RTX 3090** — O transporte nativo em 4K RGBA8 de 1 para 0 mediu 3,85 ms de cópias GPU em média numa série de 3.000 frames sem WSI. A alocação compartilhada ficou no heap de sistema. Os contadores indicaram tráfego PCIe e nenhum incremento de dados NVLink. Houve variação em séries curtas. Consulte o [relatório técnico](docs/TRANSPORTE.md), a [tabela de medições](docs/medicoes.csv) e o [contexto portátil para outra IA](CLAUDE.md).
+**Resultado nas duas RTX 3090** — Em 4K RGBA8 e 3.000 frames sem WSI, `cuda-nvlink` somou 2,12 ms de cópias GPU, com 0,63 ms na travessia entre placas, e atingiu cerca de 850 FPS nas duas direções. Os contadores NVLink registraram exatamente o volume dos frames. Sem CUDA, o transporte nativo em 4K RGBA8 de 1 para 0 mediu 3,85 ms de cópias GPU em média numa série de 3.000 frames sem WSI. A alocação compartilhada ficou no heap de sistema. Os contadores indicaram tráfego PCIe e nenhum incremento de dados NVLink. Houve variação em séries curtas. Consulte o [relatório técnico](docs/TRANSPORTE.md), a [tabela de medições](docs/medicoes.csv) e o [contexto portátil para outra IA](CLAUDE.md).
 
 ## Compilar no CachyOS ou Arch
 
@@ -19,7 +19,7 @@ bin=./out/release/dual-gpu-poc
 "$bin" --help
 ```
 
-O CMake compila e incorpora os shaders. Usa GBM 21.3+ quando disponível e detecta `nvml.h` e `libnvidia-ml` separadamente. Para indicar outro local do header, use `-DNVML_INCLUDE_DIR=/caminho/dos/headers`. Os recursos opcionais aceitam `-DPOC_ENABLE_GBM=OFF` e `-DPOC_ENABLE_NVML=OFF`. O programa não depende de CUDA, LSFG ou geração de frames.
+O CMake compila e incorpora os shaders. Usa GBM 21.3+ quando disponível e detecta `nvml.h` e `libnvidia-ml` separadamente. Para indicar outro local do header, use `-DNVML_INCLUDE_DIR=/caminho/dos/headers`. Os recursos opcionais aceitam `-DPOC_ENABLE_GBM=OFF` e `-DPOC_ENABLE_NVML=OFF`. O backend `cuda-nvlink` é compilado quando `cuda.h` e a `libcuda` do driver estão presentes. Não usa nvcc nem o runtime CUDA. Desative com `-DPOC_ENABLE_CUDA=OFF` ou indique o header com `-DCUDA_INCLUDE_DIR=/caminho`. O programa não depende de LSFG ou geração de frames.
 
 ## Identificar as placas e executar
 
@@ -43,6 +43,7 @@ O seletor aceita índice Vulkan, PCI completo e deviceUUID. Dois índices iguais
 
 | Backend | Recurso compartilhado |
 |---|---|
+| `cuda-nvlink` | Um buffer `OPAQUE_FD` em VRAM por placa e cópia CUDA entre elas pela NVLink |
 | `dmabuf-native` | Imagem com modifier não linear comum, priorizando NVIDIA |
 | `dmabuf-linear` | Imagem DRM com modifier linear explícito |
 | `dmabuf-buffer` | Buffer compartilhado, cópias imagem → buffer → imagem |
@@ -50,7 +51,7 @@ O seletor aceita índice Vulkan, PCI completo e deviceUUID. Dois índices iguais
 | `host-visible` | Dois buffers coerentes separados e cópia via CPU |
 | `auto` | Primeiro caminho funcional na ordem acima, com registro das tentativas |
 
-Um backend explícito retorna erro se não funcionar. Dentro dos backends que exportam pelo Vulkan, a seleção tenta memória local e, quando necessário, tipos não locais válidos. `--device-local-only` restringe a exportação a memória local e exclui GBM e o baseline. Veja `detail` no JSON para conferir os tipos e heaps escolhidos. Os formatos são `bgra8` (padrão), `rgba8`, `rgb10a2` e `rgba16f`.
+Um backend explícito retorna erro se não funcionar. Dentro dos backends que exportam pelo Vulkan, a seleção tenta memória local e, quando necessário, tipos não locais válidos. `--device-local-only` restringe a exportação a memória local e exclui GBM e o baseline. O `cuda-nvlink` faz uma cópia de teste na inicialização e é recusado se os contadores não mostrarem tráfego NVLink. Nesse caso, `auto` segue para DMA-BUF. Veja `detail` no JSON para conferir os tipos e heaps escolhidos. Os formatos são `bgra8` (padrão), `rgba8`, `rgb10a2` e `rgba16f`.
 
 ## Validar dados e sincronização
 
@@ -61,7 +62,7 @@ VK_LAYER_VALIDATE_SYNC=1 "$bin" --headless --backend dmabuf-native \
 WSI=1 ./scripts/validate.sh
 ```
 
-O padrão contém dígitos, uma faixa de bits com o ID, gradientes, linhas móveis e um xadrez de um pixel. `--checksum` lê as imagens de B e A, compara todos os bytes e valida o ID. Rode em separado do benchmark. A inspeção de tearing na saída física requer observar o monitor. Para diagnosticar semáforos, `--sync cpu` espera a fence de B mesmo em DMA-BUF. `--sync sync-fd` exige semáforos binários externos. O padrão `--sync auto` usa SYNC_FD nos backends DMA-BUF e fences no baseline.
+O padrão contém dígitos, uma faixa de bits com o ID, gradientes, linhas móveis e um xadrez de um pixel. `--checksum` lê as imagens de B e A, compara todos os bytes e valida o ID. Rode em separado do benchmark. A inspeção de tearing na saída física requer observar o monitor. Para diagnosticar semáforos, `--sync cpu` espera a fence de B mesmo em DMA-BUF. `--sync sync-fd` exige semáforos binários externos. O padrão `--sync auto` usa semáforos timeline em `cuda-nvlink`, SYNC_FD nos backends DMA-BUF e fences no baseline. Em uma compilação sem CUDA, rode `CUDA_BACKEND= ./scripts/validate.sh`.
 
 ## Medir e conferir relatórios
 

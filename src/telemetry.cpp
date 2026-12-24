@@ -4,6 +4,26 @@
 #include <nvml.h>
 #endif
 
+std::optional<std::array<double, 2>> nvlinkKib([[maybe_unused]] const std::string& pci) {
+#if defined(POC_NVML) && defined(NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX)
+    if (nvmlInit_v2() != NVML_SUCCESS)
+        return {};
+    nvmlDevice_t d{};
+    nvmlFieldValue_t v[2]{};
+    v[0].fieldId = NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX;
+    v[1].fieldId = NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX;
+    v[0].scopeId = v[1].scopeId = UINT_MAX;
+    bool ok = !pci.empty() && nvmlDeviceGetHandleByPciBusId_v2(pci.c_str(), &d) == NVML_SUCCESS &&
+              nvmlDeviceGetFieldValues(d, 2, v) == NVML_SUCCESS;
+    for (auto& f : v)
+        ok = ok && f.nvmlReturn == NVML_SUCCESS && f.valueType == NVML_VALUE_TYPE_UNSIGNED_LONG_LONG;
+    nvmlShutdown();
+    if (ok)
+        return std::array{double(v[0].value.ullVal), double(v[1].value.ullVal)};
+#endif
+    return {};
+}
+
 Telemetry::Telemetry(const PhysicalGpuInfo& b, const PhysicalGpuInfo& a) {
 #if defined(POC_NVML) && defined(NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX)
     if (nvmlInit_v2() != NVML_SUCCESS)

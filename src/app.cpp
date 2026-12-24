@@ -6,6 +6,7 @@
 #include "telemetry.h"
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
+#include <algorithm>
 #include <format>
 #include <iostream>
 #include <thread>
@@ -73,7 +74,9 @@ class Completions {
 struct Drain {
     const Device& b;
     const Device& a;
+    IFrameTransport& transport;
     ~Drain() {
+        transport.drain();
         vkDeviceWaitIdle(b.vk);
         vkDeviceWaitIdle(a.vk);
     }
@@ -85,12 +88,15 @@ void execute(const Session& session, const Options& o, const Device& b, const De
     auto transport = createTransport(b, a, spec, report.backend, o.localOnly);
     report.scalar("transport_setup_ms", elapsed(setup));
     report.detail = transport->detail;
-    bool external = !transport->hostCopy() && o.sync != "cpu";
+    bool timeline = transport->timeline() && o.sync != "cpu";
+    bool external = !transport->hostCopy() && !transport->timeline() && o.sync != "cpu";
+    if (transport->timeline() ? o.sync == "sync-fd" : o.sync == "timeline")
+        throw std::runtime_error(transport->name + " does not support --sync " + o.sync);
     if (transport->hostCopy() && o.sync == "sync-fd")
         throw std::runtime_error("host-visible requires --sync cpu or auto");
     if (external && (!syncSupport(b.gpu, true) || !syncSupport(a.gpu, false)))
         throw std::runtime_error("missing SYNC_FD, try --sync cpu for diagnosis");
-    report.sync = external ? "sync-fd" : "cpu";
+    report.sync = timeline ? "timeline" : external ? "sync-fd" : "cpu";
     Renderer renderer;
     renderer.init(b, spec);
     Presentation wsi;
@@ -115,7 +121,7 @@ void execute(const Session& session, const Options& o, const Device& b, const De
                                     true);
         }
     }
-    Drain drain{b, a};
+    Drain drain{b, a, *transport};
     std::vector<Sample> samples(o.frames);
     Completions completions(ring, samples);
     auto retire = [&](unsigned n) {
@@ -126,6 +132,9 @@ void execute(const Session& session, const Options& o, const Device& b, const De
         sample.render = render;
         sample.pack = pack;
         sample.local = local;
+        auto [peer, staging] = transport->peerTimes(n % ringSize);
+        sample.peer = peer;
+        sample.staging = staging;
         if (o.wsi)
             sample.blit = blit;
         if (o.checksum)
@@ -160,15 +169,25 @@ void execute(const Session& session, const Options& o, const Device& b, const De
         slot.b.stamp(2);
         if (o.checksum)
             download(cb, src, slot.verifyB.buffer, spec, true);
-        slot.b.submit({}, external ? VkSemaphore(slot.sync.signal) : VK_NULL_HANDLE);
-        std::array<VkSemaphore, 2> waits{};
+        SemaphoreOp ready;
+        if (timeline)
+            ready = transport->rendered(n + 1);
+        else if (external)
+            ready = {slot.sync.signal};
+        slot.b.submit({}, ready);
+        std::array<SemaphoreOp, 2> waits{};
         unsigned count = 0;
         auto before = Clock::now();
         if (external) {
             slot.sync.forward(b, a);
-            waits[count++] = slot.sync.wait;
-        } else
+            waits[count++] = {slot.sync.wait};
+        } else if (!timeline)
             vkCheck(slot.b.wait(), "vkWaitForFences B CPU sync");
+        if (transport->timeline()) {
+            transport->peerCopy(i, n + 1, !timeline);
+            if (timeline)
+                waits[count++] = transport->delivered(n + 1);
+        }
         sample.sync = elapsed(before);
         if (transport->hostCopy()) {
             before = Clock::now();
@@ -177,7 +196,7 @@ void execute(const Session& session, const Options& o, const Device& b, const De
         }
         if (o.wsi) {
             before = Clock::now();
-            waits[count++] = wsi.acquire(i);
+            waits[count++] = {wsi.acquire(i)};
             sample.acquire = elapsed(before);
         }
         VkCommandBuffer ca = slot.a.begin();
@@ -190,7 +209,7 @@ void execute(const Session& session, const Options& o, const Device& b, const De
         slot.a.stamp(2);
         if (o.checksum)
             download(ca, dst, slot.verifyA.buffer, spec, true);
-        slot.a.submit({waits.data(), count}, finished);
+        slot.a.submit({waits.data(), count}, {finished});
         completions.publish(n + 1);
         if (o.wsi) {
             before = Clock::now();
@@ -210,6 +229,19 @@ void execute(const Session& session, const Options& o, const Device& b, const De
     completions.wait(o.frames);
     double total = elapsed(start), cpu = processMs() - cpuStart;
     counters.finish(report);
+    if (transport->name == "cuda-nvlink") {
+        // Counters are global per GPU: NVLink traffic from another process could mask a PCIe fallback.
+        double payload = double(spec.bytes()) * o.frames / 1024;
+        auto tx = report.metrics.find("b_nvlink_tx_kib"), rx = report.metrics.find("a_nvlink_rx_kib");
+        std::string link = "unverified";
+        if (tx != report.metrics.end() && rx != report.metrics.end()) {
+            double least = std::min(tx->second.mean, rx->second.mean);
+            report.scalar("nvlink_payload_ratio", least / payload);
+            link = nvlinkCarried(least, payload) ? "confirmed" : "NOT-CONFIRMED";
+        }
+        report.detail += " run NVLink=" + link;
+        std::cout << std::format("NVLink {} for {:.0f} KiB of frames\n", link, payload);
+    }
     for (unsigned n = o.frames > ringSize ? o.frames - ringSize : 0; n < o.frames; ++n)
         retire(n);
     report.frames = o.frames;

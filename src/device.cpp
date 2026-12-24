@@ -25,8 +25,9 @@ void Device::init(bool renderer, VkSurfaceKHR surface) {
     std::vector<const char*> exts;
     if (surface)
         exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-    if (gpu.dma()) {
+    if (gpu.has(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME))
         exts.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+    if (gpu.dma()) {
         exts.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
         if (gpu.modifiers())
             exts.push_back(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME);
@@ -35,7 +36,9 @@ void Device::init(bool renderer, VkSurfaceKHR surface) {
                       VK_EXT_MEMORY_BUDGET_EXTENSION_NAME})
         if (gpu.has(name))
             exts.push_back(name);
-    VkPhysicalDeviceVulkan13Features features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+                                                       nullptr, gpu.timeline};
+    VkPhysicalDeviceVulkan13Features features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &timeline};
     features.synchronization2 = true;
     features.dynamicRendering = renderer;
     VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &features};

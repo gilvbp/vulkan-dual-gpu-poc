@@ -1,6 +1,6 @@
 # Transporte de frames entre duas RTX 3090
 
-**Experimento de 24 de dezembro de 2026.** As duas placas conseguiram compartilhar frames por DMA-BUF sem `memcpy` da CPU. No melhor resultado médio de cada direção entre os ensaios de 3.000 frames 4K, as cópias GPU somaram 3,85 ms de 1 para 0 e 3,76 ms de 0 para 1. A evidência aponta para RAM e PCIe. A importação de uma alocação em VRAM da outra placa falhou, inclusive com NV4 ativo.
+**Experimento de 24 de dezembro de 2026.** As duas placas conseguiram compartilhar frames por DMA-BUF sem `memcpy` da CPU. No melhor resultado médio de cada direção entre os ensaios de 3.000 frames 4K, as cópias GPU somaram 3,85 ms de 1 para 0 e 3,76 ms de 0 para 1. A evidência aponta para RAM e PCIe nesses caminhos. O backend `cuda-nvlink`, acrescentado depois, usa a ponte e está descrito em [NVLink com CUDA](#nvlink-com-cuda). A importação de uma alocação em VRAM da outra placa falhou, inclusive com NV4 ativo.
 
 A [tabela CSV](medicoes.csv) reúne 35 execuções sem validação. Contém médias, valores agregados e percentis das cópias GPU. Os relatórios completos locais em `reports/` têm os demais percentis e os detalhes de cada alocação. O [README](../README.md) mostra como reproduzir os testes.
 
@@ -101,9 +101,45 @@ Os [campos NVML](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlF
 
 Os contadores são por GPU e podem incluir protocolo e outros processos. A amostragem em thread própria evita bloquear o loop com medições de vazão do driver. Os campos PCIe de 32 bits são acumulados com correção de uma volta por intervalo nominal de 50 ms. Atrasos longos, múltiplas voltas ou resets dos contadores podem prejudicar a estimativa. Um campo indisponível é omitido.
 
+<a id="nvlink-com-cuda"></a>
+### NVLink com CUDA
+
+Cada placa exporta a própria memória local por `OPAQUE_FD` e a importa no CUDA **da mesma placa**, o que respeita a exigência de UUIDs iguais. O CUDA faz a cópia entre as placas:
+
+`imagem B → buffer Vulkan em B → NVLink → buffer CUDA nativo em A → buffer Vulkan em A → imagem A`
+
+O buffer nativo em A é necessário neste driver. Num teste isolado com 60 cópias de um frame 4K, repetido nos dois sentidos:
+
+| Origem → destino | GB/s | Rota segundo os contadores |
+|---|---:|---|
+| CUDA → CUDA | 52–53 | NVLink |
+| Vulkan → CUDA | 52–53 | NVLink |
+| CUDA → Vulkan | 52–53 | NVLink |
+| Vulkan → Vulkan | 7,9–8,0 | PCIe |
+
+O último caso retorna sucesso, sem aviso. Não encontramos documentação que explique essa escolha de rota. Por isso o backend compara os contadores NVLink com o volume copiado, na inicialização e no fim da execução. Sem NVML, registra `unverified`.
+
+A sincronização usa um semáforo timeline por placa. B sinaliza n, o CUDA de B espera n e copia, o CUDA de A espera o evento da cópia e sinaliza n para a fila Vulkan de A. A CPU só enfileira. `--sync cpu` troca isso por esperas na CPU.
+
+Séries de 3.000 frames RGBA8 4K, sem WSI, medidas na mesma sessão. Médias em ms:
+
+| B → A | Backend | Gravar B | Travessia | Buffer em A | Copiar A | Soma | P99 | Fim a fim | FPS |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 → 0 | cuda-nvlink | 0,705 | 0,635 | 0,088 | 0,699 | 2,128 | 2,337 | 3,487 | 858,2 |
+| 0 → 1 | cuda-nvlink | 0,706 | 0,635 | 0,086 | 0,697 | 2,124 | 2,292 | 3,528 | 848,2 |
+| 1 → 0 | dmabuf-buffer | 2,517 | – | – | 1,273 | 3,790 | 4,795 | 7,915 | 378,4 |
+| 0 → 1 | dmabuf-buffer | 1,231 | – | – | 2,492 | 3,722 | 4,688 | 7,560 | 396,2 |
+
+Nas duas séries `cuda-nvlink` os contadores marcaram 97.200.000 KiB em B Tx e em A Rx, igual ao volume dos frames. O custo está na inicialização, cerca de 220 ms contra 11 ms, e em um buffer adicional por slot em A.
+
+**Efeito da ordem na matriz.** Em `--benchmark-all` com 120 frames, a soma em 4K subiu para 5,1–5,8 ms quando `cuda-nvlink` rodou logo após `host-visible`. Isolado, na mesma matriz e com os mesmos 120 frames, ficou em 2,1–2,2 ms. O baseline mantém as GPUs quase ociosas, e foram observados clocks de memória de 810 MHz durante a matriz. É compatível com clocks reduzidos no início do caso seguinte, sem prova causal. O mesmo pode ter afetado a matriz curta anterior, em que `dmabuf-native` era o primeiro. Para comparar backends, use séries longas ou um backend por execução.
+
+**Largura PCIe.** A GPU `0000:83:00.0` opera em x8, limite da porta em que está ligada, e a `0000:41:00.0` em x16. Isso é coerente com os cerca de 2,5 ms do lado da primeira e 1,25 ms do lado da segunda nos caminhos por RAM.
+
 ### Apresentação e integridade
 
 - A validação de sincronização e integridade passou nos 48 casos de `scripts/validate.sh` com WSI habilitado, oito frames por caso. Inclui quatro formatos, cinco backends e os dois sentidos em 653×371, mais controles de CPU, auto 4K, Wayland e mesma placa. Um teste adicional com seleção PCI passou em 32 frames RGBA8 4K.
+- Com o backend `cuda-nvlink` incluído, `scripts/validate.sh` passou em 62 casos com WSI e zero erros de validação. São 14 casos novos com quatro formatos, 4K, `--sync cpu` e Wayland, nos dois sentidos. Uma compilação Clang com AddressSanitizer e UndefinedBehaviorSanitizer passou em 12 frames com checksum, com a detecção de vazamentos desligada.
 - Os 30 casos Wayland de nove frames cada passaram com `VK_LAYER_KHRONOS_validation` e validação de sincronização. O teste de desempenho FIFO separado, com 240 frames nativos de 1 para 0, transportou 4K e apresentou em 1280×720. Mediu 138,91 FPS, 7,027 ms em acquire, 0,039 ms na chamada de present e 9,602 ms até a fence em média.
 - O checksum com FNV-1a, comparação byte a byte e leitura do ID cobre as imagens locais antes da apresentação. Detecta partes de frames antigos, dados divergentes e pitch incorreto. Não verifica a saída física do monitor, tearing após a composição, fidelidade HDR ou latência até o fóton. Se a swapchain ficar obsoleta, o caso termina com o VkResult e requer nova execução.
 - GCC Release e Clang Debug com AddressSanitizer e UndefinedBehaviorSanitizer passaram nos três testes do CTest. A compilação Clang também verificou a configuração sem GBM e NVML. Os shaders passaram em `spirv-val`. O script Python conferiu os pares JSON/CSV, inclusive o erro esperado na restrição a VRAM.

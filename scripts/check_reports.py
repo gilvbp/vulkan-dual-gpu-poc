@@ -19,13 +19,15 @@ def check(file, matrix):
     require(runs, "empty report")
     if matrix:
         cases = {(r["render"], r["present"], r["width"], r["height"], r["backend"]) for r in runs}
+        # cuda-nvlink is absent from matrices recorded before that backend existed.
+        backends = {"dmabuf-native", "dmabuf-linear", "dmabuf-buffer", "gbm-dmabuf", "host-visible"}
+        backends |= {r["backend"] for r in runs} & {"cuda-nvlink"}
         a, b = runs[0]["render"], runs[0]["present"]
         expected = {(src, dst, w, h, backend)
                     for src, dst in ((a, b), (b, a))
                     for w, h in ((1920, 1080), (2560, 1440), (3840, 2160))
-                    for backend in ("dmabuf-native", "dmabuf-linear", "dmabuf-buffer",
-                                    "gbm-dmabuf", "host-visible")}
-        require(a != b and len(runs) == 30 and cases == expected, "incomplete matrix")
+                    for backend in backends}
+        require(a != b and len(runs) == len(expected) and cases == expected, "incomplete matrix")
     failures = 0
     for run in runs:
         metrics = run["metrics"]
@@ -37,6 +39,9 @@ def check(file, matrix):
                 require(metrics[key]["count"] == run["frames"], f"incomplete {key}")
             require(("cpu_copy_ms" in metrics) == (run["backend"] == "host-visible"), "unexpected CPU copy")
             require(("present_ms" in metrics) == (run["mode"] == "wayland-fifo"), "unexpected WSI")
+            require(("gpu_peer_copy_ms" in metrics) == (run["backend"] == "cuda-nvlink"), "unexpected peer copy")
+            if "nvlink_payload_ratio" in metrics:
+                require(metrics["nvlink_payload_ratio"]["mean"] >= 0.95, "cuda-nvlink run without NVLink traffic")
             bpp = 8 if run["format"] == "rgba16f" else 4
             rate = run["width"] * run["height"] * bpp * metrics["throughput_fps"]["mean"] / 1e9
             require(math.isclose(rate, metrics["effective_gb_s"]["mean"]), "inconsistent bandwidth")
@@ -60,7 +65,7 @@ def check(file, matrix):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="+", type=Path)
-    parser.add_argument("--matrix", action="store_true", help="require 5 backends x 2 directions x 3 sizes")
+    parser.add_argument("--matrix", action="store_true", help="require every backend x 2 directions x 3 sizes")
     args = parser.parse_args()
     for item in args.files:
         check(item, args.matrix)

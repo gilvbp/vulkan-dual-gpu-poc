@@ -4,6 +4,10 @@
 #include <thread>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
+
+// Data {tx, rx} summed over all links, in KiB since driver load. Empty without NVML support.
+std::optional<std::array<double, 2>> nvlinkKib(const std::string& pci);
 
 // Poll wrapping counters off the submission thread. Missing counters stay NaN.
 class Telemetry {

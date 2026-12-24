@@ -44,7 +44,9 @@ void aggregate(Report& r, const std::vector<Sample>& samples, Time start, double
     series("gpu_render_ms", [](auto& s) { return s.render; });
     series("gpu_b_pack_ms", [](auto& s) { return s.pack; });
     series("gpu_a_local_copy_ms", [](auto& s) { return s.local; });
-    series("gpu_transfer_ms", [](auto& s) { return s.pack + s.local; });
+    series("gpu_transfer_ms", [](auto& s) { return s.pack + s.local + (std::isnan(s.peer) ? 0. : s.peer + s.staging); });
+    series("gpu_peer_copy_ms", [](auto& s) { return s.peer; });
+    series("gpu_a_staging_copy_ms", [](auto& s) { return s.staging; });
     series("cpu_copy_ms", [](auto& s) { return s.copy; });
     series("sync_cpu_ms", [](auto& s) { return s.sync; });
     series("slot_wait_ms", [](auto& s) { return s.backpressure; });

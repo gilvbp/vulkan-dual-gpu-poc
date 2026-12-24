@@ -15,6 +15,7 @@ option(POC_ENABLE_NVML "Sample NVIDIA NVLink and PCIe counters if available" ON)
 if(POC_ENABLE_GBM)
   pkg_check_modules(GBM IMPORTED_TARGET gbm>=21.3)
 endif()
+option(POC_ENABLE_CUDA "Build the cuda-nvlink backend if cuda.h and libcuda are available" ON)
 find_program(GLSLC glslc REQUIRED)
 
 foreach(shader fullscreen.vert pattern.frag)
@@ -30,7 +31,7 @@ add_library(poc_core STATIC
 target_include_directories(poc_core PUBLIC src)
 target_link_libraries(poc_core PUBLIC Vulkan::Vulkan PkgConfig::DRM)
 add_executable(vulkan_dual_gpu_poc
-  src/main.cpp src/app.cpp src/vk_instance.cpp src/transport.cpp
+  src/main.cpp src/app.cpp src/vk_instance.cpp src/transport.cpp src/cuda_transport.cpp
   src/device_b_render.cpp src/device_a_present.cpp
   src/telemetry.cpp fullscreen.vert.inc pattern.frag.inc)
 set_target_properties(vulkan_dual_gpu_poc PROPERTIES OUTPUT_NAME dual-gpu-poc)
@@ -39,6 +40,20 @@ target_link_libraries(vulkan_dual_gpu_poc PRIVATE poc_core glfw Threads::Threads
 if(POC_ENABLE_GBM AND GBM_FOUND)
   target_compile_definitions(vulkan_dual_gpu_poc PRIVATE POC_GBM)
   target_link_libraries(vulkan_dual_gpu_poc PRIVATE PkgConfig::GBM)
+endif()
+
+# Driver API only: cuda.h and the libcuda shipped with the driver. No nvcc or CUDA runtime.
+if(POC_ENABLE_CUDA)
+  find_path(CUDA_INCLUDE_DIR cuda.h HINTS /opt/cuda/include /usr/local/cuda/include)
+  find_library(CUDA_LIBRARY cuda)
+endif()
+if(POC_ENABLE_CUDA AND CUDA_INCLUDE_DIR AND CUDA_LIBRARY)
+  message(STATUS "cuda-nvlink backend enabled: ${CUDA_LIBRARY}")
+  target_include_directories(vulkan_dual_gpu_poc SYSTEM PRIVATE ${CUDA_INCLUDE_DIR})
+  target_compile_definitions(vulkan_dual_gpu_poc PRIVATE POC_CUDA)
+  target_link_libraries(vulkan_dual_gpu_poc PRIVATE ${CUDA_LIBRARY})
+else()
+  message(STATUS "cuda-nvlink backend disabled")
 endif()
 
 # Management API only. No CUDA runtime, toolkit or compiler required.

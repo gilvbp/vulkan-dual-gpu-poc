@@ -14,8 +14,8 @@ std::string_view FrameSpec::name() const {
 void usage() {
     std::cout << R"(dual-gpu-poc [--probe | --benchmark | --benchmark-all] [options]
   --render-gpu 1 --present-gpu 0    Vulkan index or PCI DDDD:BB:DD.F
-  --backend auto|dmabuf-native|dmabuf-linear|dmabuf-buffer|gbm-dmabuf|host-visible
-  --sync auto|sync-fd|cpu           CPU fences for host-visible
+  --backend auto|cuda-nvlink|dmabuf-native|dmabuf-linear|dmabuf-buffer|gbm-dmabuf|host-visible
+  --sync auto|timeline|sync-fd|cpu  timeline for cuda-nvlink, CPU fences for host-visible
   --format bgra8|rgba8|rgb10a2|rgba16f
   --width 1920 --height 1080 --frames 300
   --present | --headless            Wayland FIFO or transfer only
@@ -91,7 +91,7 @@ Options parse(int argc, const char* const* argv) {
     }
     if (o.backend != "auto" && std::ranges::find(backends, o.backend) == backends.end())
         throw std::runtime_error("invalid backend: " + o.backend);
-    if (o.sync != "auto" && o.sync != "cpu" && o.sync != "sync-fd")
+    if (o.sync != "auto" && o.sync != "cpu" && o.sync != "sync-fd" && o.sync != "timeline")
         throw std::runtime_error("invalid sync");
     if (o.localOnly && (o.backend == "gbm-dmabuf" || o.backend == "host-visible"))
         throw std::runtime_error("--device-local-only requires a Vulkan exporter");

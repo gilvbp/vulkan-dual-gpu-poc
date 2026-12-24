@@ -1,4 +1,5 @@
 #include "transport.h"
+#include "cuda_transport.h"
 #include <drm_fourcc.h>
 #include <cstring>
 #include <format>
@@ -67,7 +68,7 @@ class DmaBufBufferTransport final : public Transport {
         for (auto& slot : slots) {
             slot.b.exportFlags = flags;
             slot.b.makeBuffer(b, s.bytes(), writeBuffer, false, true);
-            auto fd = slot.b.exportDma(b);
+            auto fd = slot.b.exportFd(b);
             slot.a.makeBuffer(a, s.bytes(), readBuffer, false, false, &fd, slot.b.allocation);
         }
         detail += allocationInfo();
@@ -160,7 +161,7 @@ class DmaBufImageTransport final : public Transport {
             } else {
                 slot.b.exportFlags = flags;
                 slot.b.makeImage(b, s, writeImage, &layout);
-                auto fd = slot.b.exportDma(b);
+                auto fd = slot.b.exportFd(b);
                 slot.a.makeImage(a, s, readImage, &layout, &fd);
             }
         }
@@ -192,6 +193,8 @@ std::unique_ptr<IFrameTransport> createTransport(const Device& b, const Device& 
         throw std::runtime_error("requires a Vulkan device-local export");
     if (name == "host-visible")
         return std::make_unique<HostVisibleTransport>(b, a, s);
+    if (name == "cuda-nvlink")
+        return createCudaTransport(b, a, s);
     if (!b.gpu.dma() || !a.gpu.dma())
         throw std::runtime_error("missing DMA_BUF or external_memory_fd");
     constexpr VkMemoryPropertyFlags local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,

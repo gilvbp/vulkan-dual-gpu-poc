@@ -16,19 +16,27 @@ test_case() {
         return 1
     fi
 }
+# Set CUDA_BACKEND= (empty) for a build without CUDA or a machine without NVLink.
 # Odd row widths catch incorrect assumptions about pitch. Force several slot reuses.
 for b in 1 0; do
     a=$((1-b))
     pair=(--render-gpu "$b" --present-gpu "$a")
     for format in bgra8 rgba8 rgb10a2 rgba16f; do
-        for backend in dmabuf-native dmabuf-buffer dmabuf-linear gbm-dmabuf host-visible; do
+        for backend in ${CUDA_BACKEND-cuda-nvlink} dmabuf-native dmabuf-buffer dmabuf-linear gbm-dmabuf host-visible; do
             test_case "$b-$a-$format-$backend" "${pair[@]}" --headless --width 653 --height 371 --format "$format" --backend "$backend"
         done
     done
     test_case "$b-$a-cpu" "${pair[@]}" --headless --backend dmabuf-buffer --sync cpu
+    if [[ -n ${CUDA_BACKEND-cuda-nvlink} ]]; then
+        test_case "$b-$a-cuda-cpu" "${pair[@]}" --headless --backend cuda-nvlink --sync cpu
+        test_case "$b-$a-cuda-4k" "${pair[@]}" --headless --backend cuda-nvlink --format rgba8 --width 3840 --height 2160
+    fi
     test_case "$b-$a-auto-4k" "${pair[@]}" --headless --format rgba8 --width 3840 --height 2160
     if [[ ${WSI:-0} == 1 ]]; then
         test_case "$b-$a-wayland" "${pair[@]}" --present --backend dmabuf-native
+        if [[ -n ${CUDA_BACKEND-cuda-nvlink} ]]; then
+            test_case "$b-$a-cuda-wayland" "${pair[@]}" --present --backend cuda-nvlink
+        fi
     fi
     # Positive control for native modifier code. This is NOT a dual-GPU result.
     test_case "$b-native-control" --headless --render-gpu "$b" --present-gpu "$b" --allow-same-gpu --backend dmabuf-native

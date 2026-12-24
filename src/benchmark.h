@@ -31,10 +31,13 @@ void save(const std::string& prefix, const std::vector<Report>& reports);
 struct Sample {
     Time start{}, completed{};
     double render{}, pack{}, local{}, blit = NAN, sync{}, copy = NAN, acquire = NAN, present = NAN, backpressure{};
+    double peer = NAN, staging = NAN;
     double cpu = NAN, bVram = NAN, aVram = NAN;
 };
 void aggregate(Report&, const std::vector<Sample>&, Time start, double ms, double cpuMs);
 double processMs();
+// NVLink counters are in KiB of data. Tolerates rounding, never a fallback to PCIe.
+inline bool nvlinkCarried(double kib, double payloadKib) { return payloadKib > 0 && kib >= payloadKib * .95; }
 uint64_t checksum(const void* data, size_t bytes);
 struct IntegrityError : std::runtime_error {
     using std::runtime_error::runtime_error;

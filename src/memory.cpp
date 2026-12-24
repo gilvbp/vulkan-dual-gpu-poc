@@ -38,7 +38,7 @@ void Resource::allocate(const Device& d, VkMemoryRequirements r, VkMemoryPropert
     uint32_t bits = r.memoryTypeBits;
     VkMemoryDedicatedAllocateInfo dedicated{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, nullptr, image,
                                             buffer};
-    VkExportMemoryAllocateInfo exp{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, nullptr, dmaHandle};
+    VkExportMemoryAllocateInfo exp{VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, nullptr, handleType};
     VkImportMemoryFdInfoKHR imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, nullptr, dmaHandle};
     if (exporting || fd)
         std::clog << std::format(
@@ -100,7 +100,7 @@ std::string Resource::describe(const Device& d) const {
 
 void Resource::makeBuffer(const Device& d, VkDeviceSize bytes, VkBufferUsageFlags usage, bool host, bool exporting,
                           Fd* imported, VkDeviceSize size, bool cached) {
-    VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, dmaHandle};
+    VkExternalMemoryBufferCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, handleType};
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     if (exporting || imported)
         info.pNext = &ext;
@@ -175,11 +175,11 @@ void Resource::makeImage(const Device& d, FrameSpec s, VkImageUsageFlags usage, 
     layout->check(s);
 }
 
-Fd Resource::exportDma(const Device& d) const {
-    VkMemoryGetFdInfoKHR info{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, nullptr, memory, dmaHandle};
+Fd Resource::exportFd(const Device& d) const {
+    VkMemoryGetFdInfoKHR info{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, nullptr, memory, handleType};
     int fd = -1;
     auto fn = d.proc<PFN_vkGetMemoryFdKHR>("vkGetMemoryFdKHR");
-    vkCheck(fn(d.vk, &info, &fd), "vkGetMemoryFdKHR(DMA_BUF)");
+    vkCheck(fn(d.vk, &info, &fd), "vkGetMemoryFdKHR");
     return Fd(fd);
 }
 void download(VkCommandBuffer cmd, VkImage src, VkBuffer dst, FrameSpec s, bool host) {
