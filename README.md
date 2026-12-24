@@ -1,18 +1,77 @@
-# Vulkan Dual GPU PoC (buffer export path)
+# Vulkan Dual GPU no Linux
 
-Proof of concept for a dual-GPU Vulkan pipeline on Linux.
+A GPU B renderiza um padrão animado. A GPU A importa o frame, copia para uma imagem local e pode apresentá-lo no Wayland. A aplicação cria dois `VkDevice` independentes e mantém três slots em voo. Os quatro caminhos DMA-BUF dispensam a cópia de pixels pela CPU. `host-visible` mantém a referência anterior com dois buffers mapeados e `memcpy`.
 
-Current architecture:
+**Resultado nas duas RTX 3090** — O transporte nativo em 4K RGBA8 de 1 para 0 mediu 3,85 ms de cópias GPU em média numa série de 3.000 frames sem WSI. A alocação compartilhada ficou no heap de sistema. Os contadores indicaram tráfego PCIe e nenhum incremento de dados NVLink. Houve variação em séries curtas. Consulte o [relatório técnico](docs/TRANSPORTE.md), a [tabela de medições](docs/medicoes.csv) e o [contexto portátil para outra IA](CLAUDE.md).
 
-- GPU B renders into a local image
-- GPU B copies image -> exportable shared buffer (OPAQUE_FD)
-- GPU A imports the shared buffer
-- GPU A copies buffer -> local image
-- GPU A blits local image -> swapchain
+## Compilar no CachyOS ou Arch
 
-This snapshot is the current exported project state from the conversation.
+Use um compilador C++20 com `std::format` (por exemplo GCC 13 ou superior), CMake 3.20+, Vulkan 1.3+ com synchronization2 e dynamic rendering, GLFW 3.4+ com Wayland, glslc e os headers de libdrm. O alvo de teste usa Vulkan 1.4. A consulta abaixo verifica pacotes sem instalar ou atualizar componentes.
 
+```bash
+pacman -Q gcc cmake ninja pkgconf vulkan-headers vulkan-icd-loader vulkan-tools \
+  vulkan-validation-layers glfw shaderc libdrm mesa
+pkg-config --modversion vulkan glfw3 gbm libdrm
+cmake -S . -B out/release -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build out/release -j
+ctest --test-dir out/release --output-on-failure
+bin=./out/release/dual-gpu-poc
+"$bin" --help
+```
 
-## Device-group pivot note
+O CMake compila e incorpora os shaders. Usa GBM 21.3+ quando disponível e detecta `nvml.h` e `libnvidia-ml` separadamente. Para indicar outro local do header, use `-DNVML_INCLUDE_DIR=/caminho/dos/headers`. Os recursos opcionais aceitam `-DPOC_ENABLE_GBM=OFF` e `-DPOC_ENABLE_NVML=OFF`. O programa não depende de CUDA, LSFG ou geração de frames.
 
-This exported snapshot includes `src/device_group.h` and `src/device_group.cpp` plus `docs/DEVICE_GROUP_PIVOT.md` as the next-step pivot away from the failing cross-device `OPAQUE_FD` import path. The current source tree remains the last compiling baseline; the device-group path is included as scaffold for the next implementation step.
+## Identificar as placas e executar
+
+```bash
+"$bin" --probe
+./scripts/diagnose.sh --width 3840 --height 2160
+
+# Janela Wayland em A, com o frame ID no canto superior esquerdo.
+"$bin" --render-gpu 1 --present-gpu 0 --backend auto --frames 600 --present
+
+# Identificadores PCI do host testado. Troque-os se a enumeração local for diferente.
+"$bin" --render-gpu 0000:83:00.0 --present-gpu 0000:41:00.0 \
+  --backend dmabuf-native --format rgba8 --width 3840 --height 2160 \
+  --frames 3000 --benchmark --output reports/native-4k
+
+# Diagnóstico isolado de VRAM. Aqui o driver devolveu uma máscara vazia.
+"$bin" --backend dmabuf-native --device-local-only --headless --validation --frames 8
+```
+
+O seletor aceita índice Vulkan, PCI completo e deviceUUID. Dois índices iguais exigem `--allow-same-gpu`, um controle com dois dispositivos lógicos na mesma placa. `--probe` e `--headless` dispensam o compositor. A apresentação usa GLFW com Wayland explícito, swapchain FIFO e janela de até 1280×720. A resolução do frame transportado é definida por `--width` e `--height`. Um blit adapta o frame à superfície.
+
+| Backend | Recurso compartilhado |
+|---|---|
+| `dmabuf-native` | Imagem com modifier não linear comum, priorizando NVIDIA |
+| `dmabuf-linear` | Imagem DRM com modifier linear explícito |
+| `dmabuf-buffer` | Buffer compartilhado, cópias imagem → buffer → imagem |
+| `gbm-dmabuf` | BO do GBM com modifier acordado, importado nas duas placas |
+| `host-visible` | Dois buffers coerentes separados e cópia via CPU |
+| `auto` | Primeiro caminho funcional na ordem acima, com registro das tentativas |
+
+Um backend explícito retorna erro se não funcionar. Dentro dos backends que exportam pelo Vulkan, a seleção tenta memória local e, quando necessário, tipos não locais válidos. `--device-local-only` restringe a exportação a memória local e exclui GBM e o baseline. Veja `detail` no JSON para conferir os tipos e heaps escolhidos. Os formatos são `bgra8` (padrão), `rgba8`, `rgb10a2` e `rgba16f`.
+
+## Validar dados e sincronização
+
+```bash
+VK_LAYER_VALIDATE_SYNC=1 "$bin" --headless --backend dmabuf-native \
+  --validation --checksum --width 653 --height 371 --frames 32
+"$bin" --headless --backend dmabuf-buffer --sync cpu --checksum --frames 12
+WSI=1 ./scripts/validate.sh
+```
+
+O padrão contém dígitos, uma faixa de bits com o ID, gradientes, linhas móveis e um xadrez de um pixel. `--checksum` lê as imagens de B e A, compara todos os bytes e valida o ID. Rode em separado do benchmark. A inspeção de tearing na saída física requer observar o monitor. Para diagnosticar semáforos, `--sync cpu` espera a fence de B mesmo em DMA-BUF. `--sync sync-fd` exige semáforos binários externos. O padrão `--sync auto` usa SYNC_FD nos backends DMA-BUF e fences no baseline.
+
+## Medir e conferir relatórios
+
+```bash
+"$bin" --benchmark-all --format rgba8 --frames 120 --output reports/matrix
+./scripts/check_reports.py --matrix reports/matrix.json
+FRAMES=120 FORMAT=rgba8 WSI=1 ./scripts/benchmark.sh
+./scripts/check_reports.py --matrix reports/rgba8-{headless,present}.json
+```
+
+`--benchmark` e `--benchmark-all` usam o modo sem apresentação por padrão. Adicione `--present` para incluir o compositor. A matriz usa ambas as direções do par selecionado e 1920×1080, 2560×1440 e 3840×2160. Para restringir a matriz, passe um backend específico. Cada prefixo gera JSON e CSV. Use prefixos distintos para preservar execuções anteriores.
+
+A matriz guarda falhas de backend no campo `error` e exige ao menos um sucesso por direção e resolução. A validação com erros também produz saída não zero. `check_reports.py` usa Python 3 e compara os dois arquivos, percentis, cobertura e largura de banda. Os scripts aceitam `BIN` e `REPORT_DIR`. `reports/` e `out/` ficam fora do Git. Consulte [o método de medição e suas limitações](docs/TRANSPORTE.md#como-ler-as-metricas).
