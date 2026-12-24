@@ -5,32 +5,10 @@ std::unique_ptr<IFrameTransport> createCudaTransport(const Device&, const Device
 }
 #else
 #include "telemetry.h"
-#include <cuda.h>
-#include <algorithm>
-#include <format>
+#include "cuda_util.h"
 #include <iostream>
 
 namespace {
-constexpr auto opaqueMemory = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
-
-void cuCheck(CUresult r, const char* what) {
-    if (r == CUDA_SUCCESS)
-        return;
-    const char* name = nullptr;
-    cuGetErrorName(r, &name);
-    throw std::runtime_error(std::format("{} failed with {} ({})", what, name ? name : "unknown", int(r)));
-}
-
-class Current {
-  public:
-    explicit Current(CUcontext c) { cuCheck(cuCtxPushCurrent(c), "cuCtxPushCurrent"); }
-    Current(const Current&) = delete;
-    ~Current() {
-        CUcontext old;
-        cuCtxPopCurrent(&old);
-    }
-};
-
 // One GPU as seen by both APIs. An opaque FD never leaves the physical device that exported it.
 struct Side {
     struct Slot {
@@ -51,11 +29,11 @@ struct Side {
     Side(const Side&) = delete;
 
     void init(FrameSpec spec, VkBufferUsageFlags usage, bool staging) {
-        findDevice();
+        device = cudaDevice(d);
         cuCheck(cuDevicePrimaryCtxRetain(&context, device), "cuDevicePrimaryCtxRetain");
         Current current(context);
         cuCheck(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "cuStreamCreate");
-        importTimeline();
+        importTimeline(d, timeline, &semaphore);
         for (auto& slot : slots) {
             slot.shared.handleType = opaqueMemory;
             slot.shared.makeBuffer(d, spec.bytes(), usage, false, true);
@@ -102,37 +80,6 @@ struct Side {
         CUcontext old;
         cuCtxPopCurrent(&old);
         cuDevicePrimaryCtxRelease(device);
-    }
-
-  private:
-    // CUDA and Vulkan order devices independently. Only the UUID identifies the board.
-    void findDevice() {
-        VkPhysicalDeviceIDProperties id{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
-        VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &id};
-        vkGetPhysicalDeviceProperties2(d.gpu.phys, &props);
-        int count = 0;
-        cuCheck(cuDeviceGetCount(&count), "cuDeviceGetCount");
-        for (int i = 0; i < count; ++i) {
-            CUdevice candidate;
-            CUuuid uuid;
-            cuCheck(cuDeviceGet(&candidate, i), "cuDeviceGet");
-            cuCheck(cuDeviceGetUuid(&uuid, candidate), "cuDeviceGetUuid");
-            if (std::equal(id.deviceUUID, id.deviceUUID + VK_UUID_SIZE,
-                           reinterpret_cast<const uint8_t*>(uuid.bytes))) {
-                device = candidate;
-                return;
-            }
-        }
-        throw std::runtime_error(std::format("GPU{} is not visible to CUDA", d.gpu.index));
-    }
-    void importTimeline() {
-        createTimeline(d, timeline);
-        auto fd = exportTimeline(d, timeline);
-        CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC desc{};
-        desc.type = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_FD;
-        desc.handle.fd = fd.get();
-        cuCheck(cuImportExternalSemaphore(&semaphore, &desc), "cuImportExternalSemaphore");
-        fd.release();
     }
 };
 
@@ -184,16 +131,7 @@ class CudaNvlinkTransport final : public IFrameTransport {
         cuCheck(cuInit(0), "cuInit");
         b.init(s, VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
         a.init(s, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
-        int access = 0;
-        cuCheck(cuDeviceCanAccessPeer(&access, b.device, a.device), "cuDeviceCanAccessPeer");
-        if (!access)
-            throw std::runtime_error("CUDA peer access unavailable");
-        {
-            Current current(b.context);
-            auto r = cuCtxEnablePeerAccess(a.context, 0);
-            if (r != CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED)
-                cuCheck(r, "cuCtxEnablePeerAccess");
-        }
+        enablePeer(b.context, b.device, a.context, a.device);
         detail = std::format("OPAQUE_FD per GPU, CUDA peer copy, preflight NVLink={} B[{}] A[{} + CUDA staging]",
                              preflight(), b.slots[0].shared.describe(vb), a.slots[0].shared.describe(va));
     }
@@ -212,12 +150,8 @@ class CudaNvlinkTransport final : public IFrameTransport {
         auto &from = b.slots[i], &to = a.slots[i];
         {
             Current current(b.context);
-            if (!cpuSync) {
-                CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS wait{};
-                wait.params.fence.value = value;
-                cuCheck(cuWaitExternalSemaphoresAsync(&b.semaphore, &wait, 1, b.stream),
-                        "cuWaitExternalSemaphoresAsync");
-            }
+            if (!cpuSync)
+                cudaWait(b.semaphore, value, b.stream);
             cuCheck(cuEventRecord(from.begin, b.stream), "cuEventRecord");
             copyAcross(i);
             cuCheck(cuEventRecord(from.end, b.stream), "cuEventRecord");
@@ -231,10 +165,7 @@ class CudaNvlinkTransport final : public IFrameTransport {
             cuCheck(cuStreamSynchronize(a.stream), "cuStreamSynchronize");
             return;
         }
-        CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS signal{};
-        signal.params.fence.value = value;
-        cuCheck(cuSignalExternalSemaphoresAsync(&a.semaphore, &signal, 1, a.stream),
-                "cuSignalExternalSemaphoresAsync");
+        cudaSignal(a.semaphore, value, a.stream);
         last = value;
     }
     void receive(VkCommandBuffer cmd, unsigned i, VkImage dst) override {
@@ -262,11 +193,7 @@ class CudaNvlinkTransport final : public IFrameTransport {
                 CUcontext old;
                 cuCtxPopCurrent(&old);
             }
-        uint64_t reached = 0;
-        if (vkGetSemaphoreCounterValue(a.d.vk, a.timeline, &reached) == VK_SUCCESS && reached < last) {
-            VkSemaphoreSignalInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, a.timeline, last};
-            vkSignalSemaphore(a.d.vk, &info);
-        }
+        rescueTimeline(a.d, a.timeline, last);
     }
 };
 } // namespace

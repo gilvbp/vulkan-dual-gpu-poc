@@ -22,6 +22,7 @@ struct Options {
     FrameSpec spec;
     std::string render = "1", present = "0", backend = "auto", sync = "auto", output = "reports/benchmark";
     unsigned frames = 300;
+    unsigned roundTrip = 0; // Generated frames returned per real frame.
     bool probe = false, all = false, benchmark = false, wsi = true, checksum = false, validation = false,
          help = false;
     bool sameGpu = false, localOnly = false;

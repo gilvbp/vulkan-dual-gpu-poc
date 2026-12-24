@@ -136,10 +136,37 @@ Nas duas séries `cuda-nvlink` os contadores marcaram 97.200.000 KiB em B Tx e e
 
 **Largura PCIe.** A GPU `0000:83:00.0` opera em x8, limite da porta em que está ligada, e a `0000:41:00.0` em x16. Isso é coerente com os cerca de 2,5 ms do lado da primeira e 1,25 ms do lado da segunda nos caminhos por RAM.
 
+<a id="ida-e-volta"></a>
+### Ida e volta para geração de frames
+
+`--round-trip N` modela um gerador de frames na segunda placa. A GPU do jogo renderiza e envia um frame, a outra produz N frames e eles retornam. O gerador é um substituto que copia a entrada e marca cada saída com frame e índice. Não há interpolação.
+
+`imagem G → NVLink → staging em P → imagem P → N imagens P → NVLink → staging em G → N imagens G`
+
+As imagens usam tiling ótimo e `OPAQUE_FD` dentro da mesma placa, e o CUDA as acessa como arrays. Isso dispensa as cópias entre imagem e buffer do `cuda-nvlink`. A regra da rota se repete com imagens. Num teste isolado em 4K, imagem Vulkan para memória CUDA da outra placa levou 0,63 ms por NVLink, e imagem Vulkan para imagem Vulkan levou 4,2 ms por PCIe.
+
+Médias em ms de 2.000 frames reais, um por vez, sem WSI. Ida e volta somam o cruzamento e a gravação na imagem de destino. O acréscimo é o tempo total menos a renderização e o gerador substituto, incluindo esperas e submissões.
+
+| Jogo → gerador | Quadro | N | Ida | Volta | Acréscimo | P99 |
+|---|---|---:|---:|---:|---:|---:|
+| 0 → 1 | 4K rgba8 | 1 | 0,73 | 0,83 | 2,79 | 5,43 |
+| 0 → 1 | 4K rgba8 | 2 | 0,72 | 1,43 | 2,74 | 3,15 |
+| 0 → 1 | 4K rgba8 | 3 | 0,72 | 2,14 | 3,55 | 4,00 |
+| 1 → 0 | 4K rgba8 | 1 | 0,84 | 0,72 | 2,87 | 5,77 |
+| 1 → 0 | 4K rgba8 | 2 | 0,72 | 1,43 | 2,71 | 3,10 |
+| 1 → 0 | 4K rgba8 | 3 | 0,72 | 2,18 | 3,58 | 4,05 |
+| 0 → 1 | 1440p rgba8 | 2 | 0,33 | 0,64 | 1,44 | 1,65 |
+| 0 → 1 | 1080p rgba8 | 2 | 0,19 | 0,37 | 1,01 | 1,24 |
+| 0 → 1 | 4K rgba16f | 2 | 1,43 | 2,84 | 5,02 | 5,50 |
+
+Os contadores NVLink confirmaram o volume completo nos dois sentidos em todas as linhas. Com N = 1 houve mais variação, com medianas de 2,29 e 2,05 ms e P95 de 4,67 e 5,29 ms, sem causa isolada.
+
+**O que este teste não mostra.** Não mede o tempo do LSFG, a carga de um jogo real, a apresentação, o ritmo entre frames ou a sobreposição de vários frames reais. Também espera todos os N frames antes de liberar o primeiro. Uma camada real poderia apresentar o primeiro assim que chegasse.
+
 ### Apresentação e integridade
 
 - A validação de sincronização e integridade passou nos 48 casos de `scripts/validate.sh` com WSI habilitado, oito frames por caso. Inclui quatro formatos, cinco backends e os dois sentidos em 653×371, mais controles de CPU, auto 4K, Wayland e mesma placa. Um teste adicional com seleção PCI passou em 32 frames RGBA8 4K.
-- Com o backend `cuda-nvlink` incluído, `scripts/validate.sh` passou em 62 casos com WSI e zero erros de validação. São 14 casos novos com quatro formatos, 4K, `--sync cpu` e Wayland, nos dois sentidos. Uma compilação Clang com AddressSanitizer e UndefinedBehaviorSanitizer passou em 12 frames com checksum, com a detecção de vazamentos desligada.
+- Com o backend `cuda-nvlink` e o modo de ida e volta incluídos, `scripts/validate.sh` passou em 68 casos com WSI e zero erros de validação. São 14 casos do backend, com quatro formatos, 4K, `--sync cpu` e Wayland, e 6 de ida e volta, com `rgba8`, `rgba16f` e 4K, nos dois sentidos. Cada frame devolvido é comparado byte a byte com o esperado. Uma compilação Clang com AddressSanitizer e UndefinedBehaviorSanitizer passou em 12 frames com checksum em cada modo, com a detecção de vazamentos desligada.
 - Os 30 casos Wayland de nove frames cada passaram com `VK_LAYER_KHRONOS_validation` e validação de sincronização. O teste de desempenho FIFO separado, com 240 frames nativos de 1 para 0, transportou 4K e apresentou em 1280×720. Mediu 138,91 FPS, 7,027 ms em acquire, 0,039 ms na chamada de present e 9,602 ms até a fence em média.
 - O checksum com FNV-1a, comparação byte a byte e leitura do ID cobre as imagens locais antes da apresentação. Detecta partes de frames antigos, dados divergentes e pitch incorreto. Não verifica a saída física do monitor, tearing após a composição, fidelidade HDR ou latência até o fóton. Se a swapchain ficar obsoleta, o caso termina com o VkResult e requer nova execução.
 - GCC Release e Clang Debug com AddressSanitizer e UndefinedBehaviorSanitizer passaram nos três testes do CTest. A compilação Clang também verificou a configuração sem GBM e NVML. Os shaders passaram em `spirv-val`. O script Python conferiu os pares JSON/CSV, inclusive o erro esperado na restrição a VRAM.

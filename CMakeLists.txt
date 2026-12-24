@@ -31,7 +31,7 @@ add_library(poc_core STATIC
 target_include_directories(poc_core PUBLIC src)
 target_link_libraries(poc_core PUBLIC Vulkan::Vulkan PkgConfig::DRM)
 add_executable(vulkan_dual_gpu_poc
-  src/main.cpp src/app.cpp src/vk_instance.cpp src/transport.cpp src/cuda_transport.cpp
+  src/main.cpp src/app.cpp src/vk_instance.cpp src/transport.cpp src/cuda_transport.cpp src/round_trip.cpp
   src/device_b_render.cpp src/device_a_present.cpp
   src/telemetry.cpp fullscreen.vert.inc pattern.frag.inc)
 set_target_properties(vulkan_dual_gpu_poc PROPERTIES OUTPUT_NAME dual-gpu-poc)

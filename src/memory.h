@@ -47,6 +47,8 @@ class Resource {
     VkExternalMemoryHandleTypeFlagBits handleType = dmaHandle; // For export. Imports are DMA_BUF.
     VkMemoryPropertyFlags exportFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     void makeImage(const Device&, FrameSpec, VkImageUsageFlags, Layout* layout = nullptr, Fd* imported = nullptr);
+    // Optimal tiling, device-local, exportable as OPAQUE_FD to an API on the same GPU.
+    void makeOpaqueImage(const Device&, FrameSpec, VkImageUsageFlags);
     void makeBuffer(const Device&, VkDeviceSize, VkBufferUsageFlags, bool host, bool exporting = false,
                     Fd* imported = nullptr, VkDeviceSize size = 0, bool cached = false);
     Fd exportFd(const Device&) const;

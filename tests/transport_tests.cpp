@@ -62,6 +62,11 @@ int main() {
     const char* cuda[] = {"app", "--backend", "cuda-nvlink", "--sync", "timeline", "--device-local-only"};
     check(parse(6, cuda).backend == "cuda-nvlink");
     check(nvlinkCarried(100, 100) && !nvlinkCarried(0, 100) && !nvlinkCarried(94, 100) && !nvlinkCarried(0, 0));
+    const char* trip[] = {"app", "--round-trip", "2", "--process-gpu", "1", "--render-gpu", "0"};
+    auto t = parse(7, trip);
+    check(t.roundTrip == 2 && t.present == "1" && t.render == "0" && !t.wsi);
+    const char* trip2[] = {"app", "--round-trip", "2", "--present"};
+    rejects([&] { parse(4, trip2); });
     unsigned char frame[8] = {255};
     verifyFrame({2, 1}, 1, frame, frame);
     rejects([&] { verifyFrame({2, 1}, 2, frame, frame); });

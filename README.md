@@ -64,6 +64,19 @@ WSI=1 ./scripts/validate.sh
 
 O padrão contém dígitos, uma faixa de bits com o ID, gradientes, linhas móveis e um xadrez de um pixel. `--checksum` lê as imagens de B e A, compara todos os bytes e valida o ID. Rode em separado do benchmark. A inspeção de tearing na saída física requer observar o monitor. Para diagnosticar semáforos, `--sync cpu` espera a fence de B mesmo em DMA-BUF. `--sync sync-fd` exige semáforos binários externos. O padrão `--sync auto` usa semáforos timeline em `cuda-nvlink`, SYNC_FD nos backends DMA-BUF e fences no baseline. Em uma compilação sem CUDA, rode `CUDA_BACKEND= ./scripts/validate.sh`.
 
+## Simular geração de frames na segunda GPU
+
+`--round-trip N` envia um frame pela NVLink, produz N frames na outra placa e os devolve à placa do jogo. Os frames devolvidos são cópias marcadas, **sem interpolação e sem LSFG**. O modo mede só o custo do transporte, exige CUDA e aceita `rgba8` e `rgba16f`.
+
+```bash
+# --render-gpu renderiza e recebe de volta. --process-gpu faz o papel do gerador.
+"$bin" --round-trip 2 --render-gpu 0 --process-gpu 1 --format rgba8 \
+  --width 3840 --height 2160 --frames 2000 --benchmark --output reports/round-trip
+"$bin" --round-trip 2 --format rgba8 --validation --checksum --frames 32
+```
+
+Em 4K RGBA8 com N = 2, equivalente a um multiplicador 3×, o acréscimo medido foi de 2,7 ms por frame real. Veja os [detalhes e limites](docs/TRANSPORTE.md#ida-e-volta).
+
 ## Medir e conferir relatórios
 
 ```bash

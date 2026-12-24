@@ -175,6 +175,24 @@ void Resource::makeImage(const Device& d, FrameSpec s, VkImageUsageFlags usage, 
     layout->check(s);
 }
 
+void Resource::makeOpaqueImage(const Device& d, FrameSpec s, VkImageUsageFlags usage) {
+    handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+    VkExternalMemoryImageCreateInfo ext{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, nullptr, handleType};
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, &ext};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = s.format;
+    ci.extent = s.extent();
+    ci.mipLevels = ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = usage;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    vkCheck(vkCreateImage(d.vk, &ci, nullptr, image.put(d.vk)), "vkCreateImage OPAQUE_FD");
+    VkMemoryRequirements r{};
+    vkGetImageMemoryRequirements(d.vk, image, &r);
+    allocate(d, r, 0, 0, true, nullptr, 0);
+}
+
 Fd Resource::exportFd(const Device& d) const {
     VkMemoryGetFdInfoKHR info{VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, nullptr, memory, handleType};
     int fd = -1;

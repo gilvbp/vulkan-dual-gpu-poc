@@ -31,6 +31,12 @@ for b in 1 0; do
         test_case "$b-$a-cuda-cpu" "${pair[@]}" --headless --backend cuda-nvlink --sync cpu
         test_case "$b-$a-cuda-4k" "${pair[@]}" --headless --backend cuda-nvlink --format rgba8 --width 3840 --height 2160
     fi
+    if [[ -n ${CUDA_BACKEND-cuda-nvlink} ]]; then
+        trip=(--render-gpu "$b" --process-gpu "$a" --round-trip)
+        test_case "$b-$a-trip-rgba8" "${trip[@]}" 2 --format rgba8 --width 653 --height 371
+        test_case "$b-$a-trip-rgba16f" "${trip[@]}" 3 --format rgba16f --width 653 --height 371
+        test_case "$b-$a-trip-4k" "${trip[@]}" 2 --format rgba8 --width 3840 --height 2160
+    fi
     test_case "$b-$a-auto-4k" "${pair[@]}" --headless --format rgba8 --width 3840 --height 2160
     if [[ ${WSI:-0} == 1 ]]; then
         test_case "$b-$a-wayland" "${pair[@]}" --present --backend dmabuf-native

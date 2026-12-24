@@ -22,6 +22,8 @@ void usage() {
   --validation --checksum           integrity mode, separate from benchmarks
   --output reports/benchmark        prefix for .json and .csv
   --allow-same-gpu                  explicit single-GPU control (two VkDevices)
+  --round-trip 2                    send one frame to --process-gpu and return N generated stand-ins
+  --process-gpu 0                   alias of --present-gpu. In a round trip, --render-gpu also presents
   --device-local-only               require B to export device-local Vulkan memory
 Benchmarks default to headless. --benchmark-all runs both directions and three resolutions.
 )";
@@ -66,7 +68,7 @@ Options parse(int argc, const char* const* argv) {
             headless = true;
         else if (arg == "--render-gpu")
             o.render = value();
-        else if (arg == "--present-gpu")
+        else if (arg == "--present-gpu" || arg == "--process-gpu")
             o.present = value();
         else if (arg == "--width")
             o.spec.width = number(32768);
@@ -74,6 +76,8 @@ Options parse(int argc, const char* const* argv) {
             o.spec.height = number(32768);
         else if (arg == "--frames")
             o.frames = number(1000000);
+        else if (arg == "--round-trip")
+            o.roundTrip = number(8);
         else if (arg == "--backend")
             o.backend = value();
         else if (arg == "--output")
@@ -99,6 +103,8 @@ Options parse(int argc, const char* const* argv) {
         throw std::runtime_error("--checksum requires a separate run");
     if ((o.probe && (o.checksum || o.benchmark)) || (headless && wsi))
         throw std::runtime_error("conflicting modes");
-    o.wsi = !o.probe && (wsi || (!headless && !o.benchmark));
+    if (o.roundTrip && (o.probe || o.all || wsi || o.sameGpu || o.backend != "auto" || o.sync != "auto"))
+        throw std::runtime_error("--round-trip is a separate headless mode with its own CUDA transport");
+    o.wsi = !o.probe && !o.roundTrip && (wsi || (!headless && !o.benchmark));
     return o;
 }

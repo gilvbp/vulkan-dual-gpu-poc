@@ -33,6 +33,12 @@ O caso que passou em 4K RGBA8 usa `0x0300000000606015`, DRM nativo, um plano, pi
 
 A GPU A não precisa importar a VRAM de B. Cada placa exporta a própria memória local por `OPAQUE_FD` ao CUDA da mesma placa, e o CUDA copia entre elas. **Uma cópia entre dois buffers exportados pelo Vulkan retorna sucesso, mas vai por PCIe a 8 GB/s. Com memória CUDA nativa em um dos lados, vai pela NVLink a 52 GB/s.** Por isso há um buffer CUDA intermediário em A. Não remover esse buffer sem conferir os contadores. O backend verifica a rota na inicialização e no fim. Os detalhes estão em [docs/TRANSPORTE.md](docs/TRANSPORTE.md#nvlink-com-cuda).
 
+## Ida e volta para geração de frames
+
+`--round-trip N` envia um frame à outra placa e devolve N frames substitutos, sem LSFG. As imagens Vulkan são acessadas pelo CUDA como arrays, sem cópia entre imagem e buffer. **A regra da rota vale também para imagens: um dos lados precisa ser memória CUDA nativa.** Em 4K RGBA8 com N = 2 o acréscimo foi de 2,7 ms por frame real, com P99 de 3,1 ms. Em `rgba16f` foi de 5,0 ms. O modo não mede LSFG, jogo real ou apresentação. Consulte [os resultados e limites](docs/TRANSPORTE.md#ida-e-volta).
+
+O próximo passo cogitado é um fork próprio do lsfg-vk, com licença GPL, que use este transporte. O gerador receberia imagens da própria placa. Não copiar código GPL para esta PoC.
+
 ## Medições que outra IA pode usar
 
 Resultados locais de 24/12/2026, sem WSI, 3.000 frames RGBA8 em 3840×2160 por linha. Direção em índices Vulkan. Cópia GPU é a soma das durações locais de gravar o recurso compartilhado em B e copiá-lo para a imagem de A. Fim a fim vai da preparação do frame até a observação da fence de A, com três slots em voo.
@@ -58,6 +64,7 @@ Os 48 testes de integridade incluem os cinco backends nos quatro formatos em amb
 - `src/memory.cpp` gerencia handles e FDs via RAII, tipos, tamanhos, pitch e planos. O exportador usa a lista de um modifier, o importador usa o layout explícito lido com os aspectos MEMORY_PLANE. FDs passam para o driver apenas após importação bem-sucedida.
 - `src/transport.cpp` contém `IFrameTransport`, imagens DMA-BUF nativas e lineares, buffer DMA-BUF, GBM importado pelos dois lados e o baseline `host-visible`. Os recursos são persistentes por três slots.
 - `src/cuda_transport.cpp` contém o backend `cuda-nvlink`, opcional por `POC_ENABLE_CUDA`, com um semáforo timeline por placa e posse `EXTERNAL`. `drain()` evita que uma falha do CUDA deixe A esperando para sempre.
+- `src/round_trip.cpp` contém o modo `--round-trip`. `src/cuda_util.h` reúne os auxiliares CUDA usados por ele e pelo backend.
 - `src/synchronization.cpp` e `app.cpp` usam submissões synchronization2, `FOREIGN_EXT` entre placas, GENERAL na fronteira das imagens e SYNC_FD binário temporário por sinal. O FD de sincronização tem semântica de cópia. A memória circula apenas no setup. A conclusão das duas fences libera o slot. O modo `--sync cpu` facilita o diagnóstico.
 - `src/device_b_render.cpp`, `shaders/pattern.frag` e `src/device_a_present.cpp` geram o teste e apresentam em FIFO. `--checksum` compara B e A byte a byte, calcula FNV-1a e confere bits do frame ID. O checksum termina antes do compositor.
 - `src/benchmark.cpp` e `telemetry.cpp` usam timestamps locais, relógio monotônico, orçamento de memória Vulkan e campos NVML. Os contadores são globais por GPU e podem incluir outros processos.
@@ -80,6 +87,6 @@ O teste de `dmabuf-native` restrito a memória local deve retornar falha explíc
 
 ## Pergunta aberta para a próxima investigação
 
-Com CUDA, a questão está resolvida. Falta saber se existe uma forma documentada de usar a ponte **só com Vulkan** neste driver. Outra frente é reduzir as cópias entre imagem e buffer, cerca de 0,7 ms em cada placa em 4K, que hoje dominam o tempo do `cuda-nvlink`. Verificar primeiro grupos, máscara do FD real e contadores de dados NVLink Tx/Rx, além dos bytes PCIe. Não forçar um índice quando a interseção é vazia. Não deduzir P2P do nome do backend, da presença da ponte ou da taxa de frames. Separar qualquer hipótese sobre APIs externas do resultado demonstrado nesta PoC.
+Com CUDA, a questão está resolvida. Falta saber se existe uma forma documentada de usar a ponte **só com Vulkan** neste driver. Outra frente é levar ao `cuda-nvlink` o acesso direto às imagens já usado em `--round-trip`, para eliminar as cópias entre imagem e buffer, cerca de 0,7 ms em cada placa em 4K. Verificar primeiro grupos, máscara do FD real e contadores de dados NVLink Tx/Rx, além dos bytes PCIe. Não forçar um índice quando a interseção é vazia. Não deduzir P2P do nome do backend, da presença da ponte ou da taxa de frames. Separar qualquer hipótese sobre APIs externas do resultado demonstrado nesta PoC.
 
 Consultar a [discussão 550](https://github.com/PancakeTAS/lsfg-vk/discussions/550), o [fork dual GPU](https://github.com/charlesarcher/lsfg-vk/tree/feat/dual-gpu), o [projeto oficial](https://lsfg-vk.dev/), a [compatibilidade de handles Vulkan](https://docs.vulkan.org/spec/latest/chapters/capabilities.html) e o [NVML](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlFieldValueEnums.html). A implementação é própria. Preservar as licenças dos projetos consultados.

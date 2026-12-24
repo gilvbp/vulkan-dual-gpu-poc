@@ -4,6 +4,7 @@
 #include "device_a_present.h"
 #include "device_b_render.h"
 #include "telemetry.h"
+#include "round_trip.h"
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 #include <algorithm>
@@ -262,6 +263,41 @@ void execute(const Session& session, const Options& o, const Device& b, const De
             s.mean, s.median, s.p95, s.p99, s.minimum, s.maximum);
 }
 
+Report describeRun(const Options& o, const Device& b, const Device& a, FrameSpec spec) {
+    Report report;
+    report.spec = spec;
+    report.render = b.gpu.pci.empty() ? b.gpu.uuid : b.gpu.pci;
+    report.present = a.gpu.pci.empty() ? a.gpu.uuid : a.gpu.pci;
+    report.renderUUID = b.gpu.uuid;
+    report.presentUUID = a.gpu.uuid;
+    report.renderDriver = b.gpu.driver;
+    report.presentDriver = a.gpu.driver;
+    report.validation = o.validation;
+    report.sync = o.sync;
+    return report;
+}
+
+bool runRoundTrip(const Session& session, const Options& o, const Device& b, const Device& a,
+                  std::vector<Report>& reports) {
+    auto report = describeRun(o, b, a, o.spec);
+    report.requested = report.backend = "nvlink-round-trip";
+    report.mode = "round-trip";
+    report.sync = "timeline";
+    unsigned errors = session.errors.load();
+    try {
+        roundTrip(b, a, o.roundTrip, o, report);
+        if (session.errors.load() != errors)
+            throw std::runtime_error("validation layer reported errors");
+    } catch (const IntegrityError&) {
+        throw;
+    } catch (const std::runtime_error& e) {
+        report.error = e.what();
+        std::cerr << std::format("FAILED round-trip: {}\n", e.what());
+    }
+    reports.push_back(std::move(report));
+    return reports.back().error.empty();
+}
+
 bool runCase(const Session& session, const Options& o, const Device& b, const Device& a, FrameSpec spec,
              std::string_view request, std::vector<Report>& reports) {
     for (auto backend : backends) {
@@ -270,19 +306,10 @@ bool runCase(const Session& session, const Options& o, const Device& b, const De
         if (o.localOnly &&
             (std::string_view(backend) == "gbm-dmabuf" || std::string_view(backend) == "host-visible"))
             continue;
-        Report report;
+        auto report = describeRun(o, b, a, spec);
         report.requested = request;
         report.backend = backend;
-        report.spec = spec;
         report.mode = o.wsi ? "wayland-fifo" : "headless";
-        report.render = b.gpu.pci.empty() ? b.gpu.uuid : b.gpu.pci;
-        report.present = a.gpu.pci.empty() ? a.gpu.uuid : a.gpu.pci;
-        report.renderUUID = b.gpu.uuid;
-        report.presentUUID = a.gpu.uuid;
-        report.renderDriver = b.gpu.driver;
-        report.presentDriver = a.gpu.driver;
-        report.validation = o.validation;
-        report.sync = o.sync;
         unsigned errors = session.errors.load();
         std::clog << std::format("SETUP GPU{} -> GPU{} {} {}x{} {}\n", b.gpu.index, a.gpu.index, backend,
                                  spec.width, spec.height, spec.name());
@@ -323,7 +350,9 @@ int run(Options o) {
         Device b(gpus[from]), a(gpus[to]);
         b.init(true);
         a.init(false, session.surface);
-        if (o.all) {
+        if (o.roundTrip)
+            ok = runRoundTrip(session, o, b, a, reports);
+        else if (o.all) {
             for (VkExtent2D size : {VkExtent2D{1920, 1080}, {2560, 1440}, {3840, 2160}}) {
                 FrameSpec spec{size.width, size.height, o.spec.format};
                 bool any = false;
