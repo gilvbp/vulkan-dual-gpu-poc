@@ -1,12 +1,19 @@
 #pragma once
-#include <vulkan/vulkan.h>
-#include <vector>
+#include "options.h"
+#include <atomic>
 
-class VkInstanceWrap {
-public:
-    void init(const std::vector<const char*>& extraExtensions = {});
-    void destroy();
-    VkInstance instance() const { return instance_; }
-private:
-    VkInstance instance_ = VK_NULL_HANDLE;
+struct GLFWwindow;
+class Session {
+    bool glfw = false;
+    VkDebugUtilsMessengerEXT log{};
+
+  public:
+    VkInstance instance{};
+    GLFWwindow* window{};
+    VkSurfaceKHR surface{};
+    std::atomic<unsigned> errors{};
+    Session() = default;
+    Session(const Session&) = delete;
+    void init(const Options&);
+    ~Session();
 };
