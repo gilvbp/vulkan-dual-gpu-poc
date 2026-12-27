@@ -1,12 +1,12 @@
-# Vulkan Dual GPU no Linux
+# Dual-GPU Vulkan on Linux
 
-A GPU B renderiza um padrão animado. A GPU A importa o frame, copia para uma imagem local e pode apresentá-lo no Wayland. A aplicação cria dois `VkDevice` independentes e mantém três slots em voo. O backend `cuda-nvlink` copia de VRAM para VRAM pela ponte NVLink. Os quatro caminhos DMA-BUF passam pela RAM e dispensam a cópia de pixels pela CPU. `host-visible` mantém a referência anterior com dois buffers mapeados e `memcpy`.
+GPU B renders an animated test pattern. GPU A receives each frame, copies it into a local image and can present it on Wayland. The application uses two independent `VkDevice` objects and three in-flight slots. The `cuda-nvlink` backend transfers pixels between the GPUs' local memory over NVLink. Four DMA-BUF paths use system RAM without a CPU pixel copy. The `host-visible` baseline uses two mapped buffers and `memcpy`.
 
-**Resultado nas duas RTX 3090** — Em 4K RGBA8 e 3.000 frames sem WSI, `cuda-nvlink` somou 2,12 ms de cópias GPU, com 0,63 ms na travessia entre placas, e atingiu cerca de 850 FPS nas duas direções. Os contadores NVLink registraram exatamente o volume dos frames. Sem CUDA, o transporte nativo em 4K RGBA8 de 1 para 0 mediu 3,85 ms de cópias GPU em média numa série de 3.000 frames sem WSI. A alocação compartilhada ficou no heap de sistema. Os contadores indicaram tráfego PCIe e nenhum incremento de dados NVLink. Houve variação em séries curtas. Consulte o [relatório técnico](docs/TRANSPORTE.md), a [tabela de medições](docs/medicoes.csv) e o [contexto portátil para outra IA](CLAUDE.md).
+**Results on two RTX 3090s.** In 3,000-frame 4K RGBA8 runs without presentation, `cuda-nvlink` averaged 2.12 ms of GPU copies, including 0.63 ms across the link. Pipelined throughput reached about 850 FPS in each direction. NVLink counters matched the frame payload exactly. In a separate 3,000-frame run from GPU 1 to GPU 0, native DMA-BUF averaged 3.85 ms of GPU copies. The shared allocation used the system heap. Counters showed PCIe traffic and no NVLink data increase. Short runs varied.\n\n[Technical report](docs/TRANSPORTE.md) · [Measurements](docs/medicoes.csv) · [Developer notes](CLAUDE.md) · [Follow-up frame generation research](https://github.com/gilvbp/linux-dual-gpu-research)
 
-## Compilar no CachyOS ou Arch
+## Build on CachyOS or Arch Linux
 
-Use um compilador C++20 com `std::format` (por exemplo GCC 13 ou superior), CMake 3.20+, Vulkan 1.3+ com synchronization2 e dynamic rendering, GLFW 3.4+ com Wayland, glslc e os headers de libdrm. O alvo de teste usa Vulkan 1.4. A consulta abaixo verifica pacotes sem instalar ou atualizar componentes.
+Use a C++20 compiler with `std::format` support (GCC 13 or newer, for example), CMake 3.20+, Vulkan 1.3+ with synchronization2 and dynamic rendering, GLFW 3.4+ with Wayland support, glslc and libdrm headers. The test system runs Vulkan 1.4. The package queries below do not install or upgrade anything.
 
 ```bash
 pacman -Q gcc cmake ninja pkgconf vulkan-headers vulkan-icd-loader vulkan-tools \
@@ -19,41 +19,41 @@ bin=./out/release/dual-gpu-poc
 "$bin" --help
 ```
 
-O CMake compila e incorpora os shaders. Usa GBM 21.3+ quando disponível e detecta `nvml.h` e `libnvidia-ml` separadamente. Para indicar outro local do header, use `-DNVML_INCLUDE_DIR=/caminho/dos/headers`. Os recursos opcionais aceitam `-DPOC_ENABLE_GBM=OFF` e `-DPOC_ENABLE_NVML=OFF`. O backend `cuda-nvlink` é compilado quando `cuda.h` e a `libcuda` do driver estão presentes. Não usa nvcc nem o runtime CUDA. Desative com `-DPOC_ENABLE_CUDA=OFF` ou indique o header com `-DCUDA_INCLUDE_DIR=/caminho`. O programa não depende de LSFG ou geração de frames.
+CMake compiles and embeds the shaders. It uses GBM 21.3+ when available and detects `nvml.h` and `libnvidia-ml` separately. Set `-DNVML_INCLUDE_DIR=/path/to/headers` to override the header location. Disable optional features with `-DPOC_ENABLE_GBM=OFF` or `-DPOC_ENABLE_NVML=OFF`. CMake builds `cuda-nvlink` when it finds `cuda.h` and the driver's `libcuda`. Neither nvcc nor the CUDA runtime is required. Use `-DPOC_ENABLE_CUDA=OFF` to disable it or `-DCUDA_INCLUDE_DIR=/path/to/headers` to locate the header. The PoC runs independently of LSFG.
 
-## Identificar as placas e executar
+## Select GPUs and run
 
 ```bash
 "$bin" --probe
 ./scripts/diagnose.sh --width 3840 --height 2160
 
-# Janela Wayland em A, com o frame ID no canto superior esquerdo.
+# Open a Wayland window on A with the frame ID in the upper left.
 "$bin" --render-gpu 1 --present-gpu 0 --backend auto --frames 600 --present
 
-# Identificadores PCI do host testado. Troque-os se a enumeração local for diferente.
+# Replace these PCI addresses with the ones reported on your system.
 "$bin" --render-gpu 0000:83:00.0 --present-gpu 0000:41:00.0 \
   --backend dmabuf-native --format rgba8 --width 3840 --height 2160 \
   --frames 3000 --benchmark --output reports/native-4k
 
-# Diagnóstico isolado de VRAM. Aqui o driver devolveu uma máscara vazia.
+# VRAM-only diagnostic. The driver returned an empty mask on the test system.
 "$bin" --backend dmabuf-native --device-local-only --headless --validation --frames 8
 ```
 
-O seletor aceita índice Vulkan, PCI completo e deviceUUID. Dois índices iguais exigem `--allow-same-gpu`, um controle com dois dispositivos lógicos na mesma placa. `--probe` e `--headless` dispensam o compositor. A apresentação usa GLFW com Wayland explícito, swapchain FIFO e janela de até 1280×720. A resolução do frame transportado é definida por `--width` e `--height`. Um blit adapta o frame à superfície.
+Select GPUs by Vulkan index, full PCI address or deviceUUID. To run two logical devices on one card as a control, pass `--allow-same-gpu`. Neither `--probe` nor `--headless` requires a compositor. Presentation explicitly selects Wayland through GLFW, uses a FIFO swapchain and opens a window up to 1280×720. Set the transport resolution with `--width` and `--height`. A blit scales the image to the surface.
 
-| Backend | Recurso compartilhado |
+| Backend | Shared resource |
 |---|---|
-| `cuda-nvlink` | Um buffer `OPAQUE_FD` em VRAM por placa e cópia CUDA entre elas pela NVLink |
-| `dmabuf-native` | Imagem com modifier não linear comum, priorizando NVIDIA |
-| `dmabuf-linear` | Imagem DRM com modifier linear explícito |
-| `dmabuf-buffer` | Buffer compartilhado, cópias imagem → buffer → imagem |
-| `gbm-dmabuf` | BO do GBM com modifier acordado, importado nas duas placas |
-| `host-visible` | Dois buffers coerentes separados e cópia via CPU |
-| `auto` | Primeiro caminho funcional na ordem acima, com registro das tentativas |
+| `cuda-nvlink` | One `OPAQUE_FD` buffer in VRAM per card and a CUDA peer copy over NVLink |
+| `dmabuf-native` | Image with a common non-linear modifier, preferring NVIDIA modifiers |
+| `dmabuf-linear` | DRM image with an explicit linear modifier |
+| `dmabuf-buffer` | Shared buffer with image-to-buffer and buffer-to-image copies |
+| `gbm-dmabuf` | GBM buffer object with a negotiated modifier imported on both cards |
+| `host-visible` | Two separate coherent buffers and a CPU copy |
+| `auto` | First working backend in the order above, logging each attempt |
 
-Um backend explícito retorna erro se não funcionar. Dentro dos backends que exportam pelo Vulkan, a seleção tenta memória local e, quando necessário, tipos não locais válidos. `--device-local-only` restringe a exportação a memória local e exclui GBM e o baseline. O `cuda-nvlink` faz uma cópia de teste na inicialização e é recusado se os contadores não mostrarem tráfego NVLink. Nesse caso, `auto` segue para DMA-BUF. Veja `detail` no JSON para conferir os tipos e heaps escolhidos. Os formatos são `bgra8` (padrão), `rgba8`, `rgb10a2` e `rgba16f`.
+An explicitly selected backend fails if unavailable. Vulkan exporters try local memory first, then compatible non-local types. `--device-local-only` requires local exports and excludes GBM and the baseline. At startup, `cuda-nvlink` requires counters to confirm traffic from a test copy. If verification fails, `auto` proceeds to DMA-BUF. Check `detail` in the JSON for the selected types and heaps. Supported formats are `bgra8` (default), `rgba8`, `rgb10a2` and `rgba16f`.
 
-## Validar dados e sincronização
+## Validate data and synchronization
 
 ```bash
 VK_LAYER_VALIDATE_SYNC=1 "$bin" --headless --backend dmabuf-native \
@@ -62,22 +62,22 @@ VK_LAYER_VALIDATE_SYNC=1 "$bin" --headless --backend dmabuf-native \
 WSI=1 ./scripts/validate.sh
 ```
 
-O padrão contém dígitos, uma faixa de bits com o ID, gradientes, linhas móveis e um xadrez de um pixel. `--checksum` lê as imagens de B e A, compara todos os bytes e valida o ID. Rode em separado do benchmark. A inspeção de tearing na saída física requer observar o monitor. Para diagnosticar semáforos, `--sync cpu` espera a fence de B mesmo em DMA-BUF. `--sync sync-fd` exige semáforos binários externos. O padrão `--sync auto` usa semáforos timeline em `cuda-nvlink`, SYNC_FD nos backends DMA-BUF e fences no baseline. Em uma compilação sem CUDA, rode `CUDA_BACKEND= ./scripts/validate.sh`.
+The pattern contains digits, a bit strip encoding the frame ID, gradients, moving lines and a one-pixel checkerboard. Run `--checksum` separately from benchmarks to read both images, compare every byte and verify the ID. Check the physical display for tearing. To diagnose semaphore issues, `--sync cpu` waits on B's fence even with DMA-BUF. `--sync sync-fd` requires external binary semaphores. The default `--sync auto` uses timeline semaphores for `cuda-nvlink`, SYNC_FD for DMA-BUF and fences for the baseline. For builds without CUDA, run `CUDA_BACKEND= ./scripts/validate.sh`.
 
-## Simular geração de frames na segunda GPU
+## Simulate frame generation on the second GPU
 
-`--round-trip N` envia um frame pela NVLink, produz N frames na outra placa e os devolve à placa do jogo. Os frames devolvidos são cópias marcadas, **sem interpolação e sem LSFG**. O modo mede só o custo do transporte, exige CUDA e aceita `rgba8` e `rgba16f`.
+`--round-trip N` sends one frame over NVLink and returns N marked copies from the second card to the game GPU. This isolates transport costs. **No interpolation or LSFG runs in this test.** The mode requires CUDA and accepts `rgba8` and `rgba16f`.
 
 ```bash
-# --render-gpu renderiza e recebe de volta. --process-gpu faz o papel do gerador.
+# --render-gpu renders and receives the results. --process-gpu stands in for the generator.
 "$bin" --round-trip 2 --render-gpu 0 --process-gpu 1 --format rgba8 \
   --width 3840 --height 2160 --frames 2000 --benchmark --output reports/round-trip
 "$bin" --round-trip 2 --format rgba8 --validation --checksum --frames 32
 ```
 
-Em 4K RGBA8 com N = 2, equivalente a um multiplicador 3×, o acréscimo medido foi de 2,7 ms por frame real. Veja os [detalhes e limites](docs/TRANSPORTE.md#ida-e-volta).
+At 4K RGBA8 with N = 2, equivalent to 3× output, the measured overhead was 2.7 ms per real frame. See [details and limitations](docs/TRANSPORTE.md#ida-e-volta).
 
-## Medir e conferir relatórios
+## Benchmark and verify reports
 
 ```bash
 "$bin" --benchmark-all --format rgba8 --frames 120 --output reports/matrix
@@ -86,6 +86,7 @@ FRAMES=120 FORMAT=rgba8 WSI=1 ./scripts/benchmark.sh
 ./scripts/check_reports.py --matrix reports/rgba8-{headless,present}.json
 ```
 
-`--benchmark` e `--benchmark-all` usam o modo sem apresentação por padrão. Adicione `--present` para incluir o compositor. A matriz usa ambas as direções do par selecionado e 1920×1080, 2560×1440 e 3840×2160. Para restringir a matriz, passe um backend específico. Cada prefixo gera JSON e CSV. Use prefixos distintos para preservar execuções anteriores.
+`--benchmark` and `--benchmark-all` default to headless mode. Add `--present` to include the compositor. The matrix covers both directions at 1920×1080, 2560×1440 and 3840×2160. Select a backend to restrict the matrix. Each output prefix produces JSON and CSV files. Choose distinct prefixes to keep previous runs.
 
-A matriz guarda falhas de backend no campo `error` e exige ao menos um sucesso por direção e resolução. A validação com erros também produz saída não zero. `check_reports.py` usa Python 3 e compara os dois arquivos, percentis, cobertura e largura de banda. Os scripts aceitam `BIN` e `REPORT_DIR`. `reports/` e `out/` ficam fora do Git. Consulte [o método de medição e suas limitações](docs/TRANSPORTE.md#como-ler-as-metricas).
+The matrix records backend failures in `error` and requires at least one success per direction and resolution. Validation errors also produce a nonzero exit status. The Python 3 script `check_reports.py` checks consistency between the files, percentiles, coverage and bandwidth. Scripts accept `BIN` and `REPORT_DIR`. Git ignores `reports/` and `out/`. See [measurement methods and limitations](docs/TRANSPORTE.md#como-ler-as-metricas).
+
