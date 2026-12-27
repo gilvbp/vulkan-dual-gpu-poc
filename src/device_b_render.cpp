@@ -1,191 +1,105 @@
 #include "device_b_render.h"
-#include "util.h"
 
-#include <stdexcept>
+namespace {
+constexpr uint32_t vertex[] =
+#include "fullscreen.vert.inc"
+    ;
+constexpr uint32_t fragment[] =
+#include "pattern.frag.inc"
+    ;
+struct Push {
+    uint32_t id, w, h;
+};
+using Module = Owned<VkShaderModule, vkDestroyShaderModule>;
+template <size_t N> Module shader(VkDevice dev, const uint32_t (&words)[N]) {
+    VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, sizeof(words), words};
+    Module m;
+    vkCheck(vkCreateShaderModule(dev, &info, nullptr, m.put(dev)), "vkCreateShaderModule");
+    return m;
+}
+} // namespace
 
-static uint32_t findMemoryTypeLocal(
-    VkPhysicalDevice phys,
-    uint32_t typeBits,
-    VkMemoryPropertyFlags props)
-{
-    VkPhysicalDeviceMemoryProperties mp{};
-    vkGetPhysicalDeviceMemoryProperties(phys, &mp);
-
-    for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
-        if ((typeBits & (1u << i)) &&
-            (mp.memoryTypes[i].propertyFlags & props) == props) {
-            return i;
-        }
+void Renderer::init(const Device& d, FrameSpec s) {
+    spec = s;
+    VkDevice dev = d.vk;
+    auto usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (!localSupport(d.gpu, s, usage))
+        throw std::runtime_error("unsupported render target on B");
+    for (auto& target : targets) {
+        target.storage.makeImage(d, s, usage);
+        VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        view.image = target.storage.image;
+        view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        view.format = s.format;
+        view.subresourceRange = colorRange;
+        vkCheck(vkCreateImageView(dev, &view, nullptr, target.view.put(dev)), "vkCreateImageView");
     }
-
-    throw std::runtime_error("no suitable memory type");
+    VkPushConstantRange range{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
+    VkPipelineLayoutCreateInfo l{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    l.pushConstantRangeCount = 1;
+    l.pPushConstantRanges = &range;
+    vkCheck(vkCreatePipelineLayout(dev, &l, nullptr, layout.put(dev)), "vkCreatePipelineLayout");
+    auto vs = shader(dev, vertex), fs = shader(dev, fragment);
+    VkPipelineShaderStageCreateInfo stages[]{
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main"},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs,
+         "main"}};
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport viewport{0, 0, float(s.width), float(s.height), 0, 1};
+    VkRect2D scissor{{0, 0}, {s.width, s.height}};
+    VkPipelineViewportStateCreateInfo vp{
+        VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, &viewport, 1, &scissor};
+    VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    raster.lineWidth = 1;
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState att{};
+    att.colorWriteMask = 0xf;
+    VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    blend.attachmentCount = 1;
+    blend.pAttachments = &att;
+    VkPipelineRenderingCreateInfo render{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    render.colorAttachmentCount = 1;
+    render.pColorAttachmentFormats = &spec.format;
+    VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &render};
+    info.stageCount = 2;
+    info.pStages = stages;
+    info.pVertexInputState = &vi;
+    info.pInputAssemblyState = &ia;
+    info.pViewportState = &vp;
+    info.pRasterizationState = &raster;
+    info.pMultisampleState = &ms;
+    info.pColorBlendState = &blend;
+    info.layout = layout;
+    vkCheck(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &info, nullptr, pipeline.put(dev)),
+            "vkCreateGraphicsPipelines");
 }
 
-void DeviceBRender::init(
-    VkPhysicalDevice phys,
-    VkDevice dev,
-    uint32_t graphicsQueueFamily,
-    VkQueue graphicsQueue)
-{
-    phys_ = phys;
-    dev_ = dev;
-    queueFamily_ = graphicsQueueFamily;
-    queue_ = graphicsQueue;
-
-    VkCommandPoolCreateInfo pci{};
-    pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    pci.queueFamilyIndex = queueFamily_;
-
-    vkCheck(vkCreateCommandPool(dev_, &pci, nullptr, &cmdPool_), "vkCreateCommandPool B");
-    timestampsB_.init(phys_, dev_, QB_COUNT);
-}
-
-void DeviceBRender::createSharedTargets(
-    uint32_t frameCount,
-    const SharedImageCreateInfo& info)
-{
-    imageInfo_ = info;
-    bufferSize_ = static_cast<VkDeviceSize>(info.width) * info.height * 4;
-
-    renderImages_.resize(frameCount);
-    renderImageMemory_.resize(frameCount);
-    readbackBuffers_.resize(frameCount);
-    readbackMemory_.resize(frameCount);
-    mappedPtrs_.resize(frameCount, nullptr);
-
-    for (uint32_t i = 0; i < frameCount; ++i) {
-        VkImageCreateInfo ici{};
-        ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ici.imageType = VK_IMAGE_TYPE_2D;
-        ici.format = info.format;
-        ici.extent = {info.width, info.height, 1};
-        ici.mipLevels = 1;
-        ici.arrayLayers = 1;
-        ici.samples = VK_SAMPLE_COUNT_1_BIT;
-        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ici.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-
-        vkCheck(vkCreateImage(dev_, &ici, nullptr, &renderImages_[i]), "vkCreateImage render image");
-
-        VkMemoryRequirements reqImg{};
-        vkGetImageMemoryRequirements(dev_, renderImages_[i], &reqImg);
-
-        VkMemoryAllocateInfo maiImg{};
-        maiImg.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        maiImg.allocationSize = reqImg.size;
-        maiImg.memoryTypeIndex = findMemoryTypeLocal(
-            phys_, reqImg.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-
-        vkCheck(vkAllocateMemory(dev_, &maiImg, nullptr, &renderImageMemory_[i]), "vkAllocateMemory render image");
-        vkCheck(vkBindImageMemory(dev_, renderImages_[i], renderImageMemory_[i], 0), "vkBindImageMemory render image");
-
-        VkBufferCreateInfo bci{};
-        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bci.size = bufferSize_;
-        bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        vkCheck(vkCreateBuffer(dev_, &bci, nullptr, &readbackBuffers_[i]), "vkCreateBuffer readback");
-
-        VkMemoryRequirements reqBuf{};
-        vkGetBufferMemoryRequirements(dev_, readbackBuffers_[i], &reqBuf);
-
-        VkMemoryAllocateInfo maiBuf{};
-        maiBuf.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        maiBuf.allocationSize = reqBuf.size;
-        maiBuf.memoryTypeIndex = findMemoryTypeLocal(
-            phys_, reqBuf.memoryTypeBits,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-
-        vkCheck(vkAllocateMemory(dev_, &maiBuf, nullptr, &readbackMemory_[i]), "vkAllocateMemory readback");
-        vkCheck(vkBindBufferMemory(dev_, readbackBuffers_[i], readbackMemory_[i], 0), "vkBindBufferMemory readback");
-        vkCheck(vkMapMemory(dev_, readbackMemory_[i], 0, bufferSize_, 0, &mappedPtrs_[i]), "vkMapMemory readback");
-    }
-
-    cmdBuffers_.resize(frameCount);
-
-    VkCommandBufferAllocateInfo ai{};
-    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    ai.commandPool = cmdPool_;
-    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    ai.commandBufferCount = static_cast<uint32_t>(cmdBuffers_.size());
-
-    vkCheck(vkAllocateCommandBuffers(dev_, &ai, cmdBuffers_.data()), "vkAllocateCommandBuffers B");
-}
-
-void DeviceBRender::renderFrame(uint32_t slot, uint64_t frameId)
-{
-    VkCommandBuffer cmd = cmdBuffers_[slot];
-    vkResetCommandBuffer(cmd, 0);
-
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    vkCheck(vkBeginCommandBuffer(cmd, &bi), "vkBeginCommandBuffer B");
-
-    timestampsB_.reset(cmd, 0, QB_COUNT);
-    timestampsB_.write2(cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, QB_BEGIN_RENDER);
-
-    VkImage image = renderImages_[slot];
-    VkBuffer buffer = readbackBuffers_[slot];
-
-    VkImageMemoryBarrier2 toTransferDst{};
-    toTransferDst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    toTransferDst.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
-    toTransferDst.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-    toTransferDst.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    toTransferDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    toTransferDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    toTransferDst.image = image;
-    toTransferDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-
-    VkDependencyInfo dep0{};
-    dep0.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    dep0.imageMemoryBarrierCount = 1;
-    dep0.pImageMemoryBarriers = &toTransferDst;
-    vkCmdPipelineBarrier2(cmd, &dep0);
-
-    float t = (frameId % 255) / 255.0f;
-    VkClearColorValue clearColor{{t, 0.2f, 1.0f - t, 1.0f}};
-    VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clearColor, 1, &range);
-
-    VkImageMemoryBarrier2 toTransferSrc{};
-    toTransferSrc.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-    toTransferSrc.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-    toTransferSrc.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    toTransferSrc.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-    toTransferSrc.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
-    toTransferSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    toTransferSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    toTransferSrc.image = image;
-    toTransferSrc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-
-    VkDependencyInfo dep1{};
-    dep1.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-    dep1.imageMemoryBarrierCount = 1;
-    dep1.pImageMemoryBarriers = &toTransferSrc;
-    vkCmdPipelineBarrier2(cmd, &dep1);
-
-    VkBufferImageCopy region{};
-    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = {imageInfo_.width, imageInfo_.height, 1};
-
-    vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
-
-    timestampsB_.write2(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, QB_END_RENDER);
-    vkCheck(vkEndCommandBuffer(cmd), "vkEndCommandBuffer B");
-
-    VkCommandBufferSubmitInfo cmdInfo{};
-    cmdInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-    cmdInfo.commandBuffer = cmd;
-
-    VkSubmitInfo2 submit{};
-    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-    submit.commandBufferInfoCount = 1;
-    submit.pCommandBufferInfos = &cmdInfo;
-
-    vkCheck(vkQueueSubmit2(queue_, 1, &submit, VK_NULL_HANDLE), "vkQueueSubmit2 B");
-    vkQueueWaitIdle(queue_);
+VkImage Renderer::draw(VkCommandBuffer cmd, unsigned i, uint32_t id) const {
+    auto& target = targets[i];
+    VkImage img = target.storage.image;
+    constexpr auto output = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    constexpr auto write = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    constexpr auto layoutColor = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    imageBarrier(cmd, img, VK_IMAGE_LAYOUT_UNDEFINED, layoutColor, 0, 0, output, write);
+    VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    att.imageView = target.view;
+    att.imageLayout = layoutColor;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo render{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    render.renderArea.extent = {spec.width, spec.height};
+    render.layerCount = 1;
+    render.colorAttachmentCount = 1;
+    render.pColorAttachments = &att;
+    vkCmdBeginRendering(cmd, &render);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    Push push{id, spec.width, spec.height};
+    vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    vkCmdEndRendering(cmd);
+    imageBarrier(cmd, img, layoutColor, srcLayout, output, write, transfer, readCopy);
+    return img;
 }

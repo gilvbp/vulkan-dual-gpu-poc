@@ -1,5 +1,9 @@
 # Device group pivot scaffold
 
+> Historical note from the previous snapshot. The two RTX 3090s enumerate in
+> separate groups on driver 621.73.07. The current implementation uses two
+> logical devices. See [the current transport report](TRANSPORTE.md).
+
 This snapshot keeps the last compiling project state and adds the first source files for the `VK_KHR_device_group` / Vulkan 1.1+ device-group pivot:
 
 - `src/device_group.h`

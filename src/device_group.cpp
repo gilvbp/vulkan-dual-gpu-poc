@@ -1,12 +1,11 @@
 #include "device_group.h"
+#include "util.h"
 #include <stdexcept>
 
 std::vector<DeviceGroupInfo> DeviceGroup::enumerate(VkInstance instance) {
     uint32_t count = 0;
     VkResult r = vkEnumeratePhysicalDeviceGroups(instance, &count, nullptr);
-    if (r != VK_SUCCESS || count == 0) {
-        throw std::runtime_error("vkEnumeratePhysicalDeviceGroups count failed");
-    }
+    vkCheck(r, "vkEnumeratePhysicalDeviceGroups count");
 
     std::vector<VkPhysicalDeviceGroupProperties> props(count);
     for (auto& p : props) {
@@ -14,9 +13,7 @@ std::vector<DeviceGroupInfo> DeviceGroup::enumerate(VkInstance instance) {
     }
 
     r = vkEnumeratePhysicalDeviceGroups(instance, &count, props.data());
-    if (r != VK_SUCCESS) {
-        throw std::runtime_error("vkEnumeratePhysicalDeviceGroups data failed");
-    }
+    vkCheck(r, "vkEnumeratePhysicalDeviceGroups data");
 
     std::vector<DeviceGroupInfo> out;
     out.reserve(count);

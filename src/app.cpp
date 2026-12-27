@@ -1,212 +1,377 @@
 #include "app.h"
-#include "util.h"
-
+#include "benchmark.h"
+#include "transport.h"
+#include "device_a_present.h"
+#include "device_b_render.h"
+#include "telemetry.h"
+#include "round_trip.h"
+#define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
-#include <chrono>
+#include <algorithm>
+#include <format>
 #include <iostream>
-#include <set>
-#include <stdexcept>
 #include <thread>
-#include <vector>
 
-static VkDevice createLogicalDevice(
-    VkPhysicalDevice phys,
-    const QueueFamilySelection& qf,
-    const std::vector<const char*>& exts)
-{
-    std::set<uint32_t> uniqueQueues = { qf.graphics, qf.compute };
+namespace {
+struct Slot {
+    Commands b, a;
+    Resource local, verifyB, verifyA;
+    SyncFd sync;
+};
+using Ring = std::array<Slot, ringSize>;
 
-    float prio = 1.0f;
-    std::vector<VkDeviceQueueCreateInfo> qcis;
-    qcis.reserve(uniqueQueues.size());
-
-    for (uint32_t q : uniqueQueues) {
-        VkDeviceQueueCreateInfo qci{};
-        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-        qci.queueFamilyIndex = q;
-        qci.queueCount = 1;
-        qci.pQueuePriorities = &prio;
-        qcis.push_back(qci);
-    }
-
-    VkPhysicalDeviceTimelineSemaphoreFeatures timelineFeature{};
-    timelineFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
-    timelineFeature.timelineSemaphore = VK_TRUE;
-
-    VkPhysicalDeviceDynamicRenderingFeatures dynamicRendering{};
-    dynamicRendering.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
-    dynamicRendering.pNext = &timelineFeature;
-    dynamicRendering.dynamicRendering = VK_TRUE;
-
-    VkPhysicalDeviceSynchronization2Features sync2{};
-    sync2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
-    sync2.pNext = &dynamicRendering;
-    sync2.synchronization2 = VK_TRUE;
-
-    VkPhysicalDeviceFeatures2 features2{};
-    features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-    features2.pNext = &sync2;
-
-    VkDeviceCreateInfo dci{};
-    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    dci.pNext = &features2;
-    dci.queueCreateInfoCount = static_cast<uint32_t>(qcis.size());
-    dci.pQueueCreateInfos = qcis.data();
-    dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
-    dci.ppEnabledExtensionNames = exts.data();
-
-    VkDevice dev = VK_NULL_HANDLE;
-    vkCheck(vkCreateDevice(phys, &dci, nullptr, &dev), "vkCreateDevice");
-    return dev;
-}
-
-void App::run() {
-    init();
-    loop();
-    shutdown();
-}
-
-void App::init() {
-    if (!glfwInit()) {
-        throw std::runtime_error("glfwInit failed");
-    }
-
-    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    window_ = glfwCreateWindow(1280, 720, "vulkan-dual-gpu-poc", nullptr, nullptr);
-    if (!window_) {
-        throw std::runtime_error("glfwCreateWindow failed");
-    }
-
-    uint32_t glfwExtCount = 0;
-    const char** glfwExts = glfwGetRequiredInstanceExtensions(&glfwExtCount);
-    std::vector<const char*> instanceExts(glfwExts, glfwExts + glfwExtCount);
-
-    instanceWrap_.init(instanceExts);
-
-    if (glfwCreateWindowSurface(instanceWrap_.instance(), window_, nullptr, &surface_) != VK_SUCCESS) {
-        throw std::runtime_error("glfwCreateWindowSurface failed");
-    }
-
-    gpus_ = GpuSelect::enumerate(instanceWrap_.instance());
-    if (gpus_.size() < 2) {
-        throw std::runtime_error("need at least 2 Vulkan GPUs");
-    }
-
-    gpuAIndex_ = 0;
-    gpuBIndex_ = 1;
-
-    std::cout << "GPU A: " << gpus_[gpuAIndex_].props.deviceName << "\n";
-    std::cout << "GPU B: " << gpus_[gpuBIndex_].props.deviceName << "\n";
-
-    createDevices();
-    createSharedResources();
-    presentA_.createSwapchain(surface_, 1280, 720);
-}
-
-void App::createDevices() {
-    std::vector<const char*> extsA = {
-        VK_KHR_SWAPCHAIN_EXTENSION_NAME
-    };
-
-    std::vector<const char*> extsB = {};
-
-    deviceA_ = createLogicalDevice(gpus_[gpuAIndex_].phys, gpus_[gpuAIndex_].qf, extsA);
-    deviceB_ = createLogicalDevice(gpus_[gpuBIndex_].phys, gpus_[gpuBIndex_].qf, extsB);
-
-    vkGetDeviceQueue(deviceA_, gpus_[gpuAIndex_].qf.graphics, 0, &graphicsQueueA_);
-    vkGetDeviceQueue(deviceA_, gpus_[gpuAIndex_].qf.compute, 0, &computeQueueA_);
-    presentQueueA_ = graphicsQueueA_;
-
-    vkGetDeviceQueue(deviceB_, gpus_[gpuBIndex_].qf.graphics, 0, &graphicsQueueB_);
-
-    renderB_.init(gpus_[gpuBIndex_].phys, deviceB_, gpus_[gpuBIndex_].qf.graphics, graphicsQueueB_);
-    presentA_.init(gpus_[gpuAIndex_].phys, deviceA_, gpus_[gpuAIndex_].qf.graphics, gpus_[gpuAIndex_].qf.compute, graphicsQueueA_, computeQueueA_, presentQueueA_);
-}
-
-void App::createSharedResources() {
-    sharedInfo_.width = 1920;
-    sharedInfo_.height = 1080;
-    sharedInfo_.format = VK_FORMAT_R8G8B8A8_UNORM;
-
-    renderB_.createSharedTargets(frameSlots_, sharedInfo_);
-    presentA_.createSharedTargets(frameSlots_, sharedInfo_);
-}
-
-void App::loop() {
-    uint64_t frameId = 1;
-
-    while (running_ && !glfwWindowShouldClose(window_)) {
-        glfwPollEvents();
-
-        const uint32_t renderSlot = static_cast<uint32_t>((frameId - 1) % frameSlots_);
-        renderB_.renderFrame(renderSlot, frameId);
-        mailbox_.publishRendered(frameId, renderSlot);
-
-        uint64_t chosenFrameId = 0;
-        uint32_t chosenSlot = 0;
-
-        if (lowLatencyMode_) {
-            if (!mailbox_.tryAcquireLatest(chosenFrameId, chosenSlot)) {
-                ++frameId;
-                continue;
+// Wait immediately on the submitted fences, not at the next reuse three frames later.
+// The main thread never resets a fence or command pool until this observer releases it.
+class Completions {
+    Ring& ring;
+    std::vector<Sample>& samples;
+    std::atomic<unsigned> submitted{}, completed{};
+    VkResult result = VK_SUCCESS;
+    std::thread observer;
+    void observe() {
+        for (unsigned n = 0; n < samples.size(); ++n) {
+            submitted.wait(n);
+            if (submitted.load() == UINT32_MAX)
+                return;
+            auto& slot = ring[n % ringSize];
+            result = slot.a.wait();
+            samples[n].completed = Clock::now();
+            if (result == VK_SUCCESS)
+                result = slot.b.wait();
+            if (result != VK_SUCCESS) {
+                completed.store(UINT32_MAX);
+                completed.notify_one();
+                return;
             }
-        } else {
-            chosenFrameId = frameId;
-            chosenSlot = renderSlot;
+            completed.store(n + 1);
+            completed.notify_one();
         }
-
-        auto cpuBeforeWait = std::chrono::steady_clock::now();
-        presentA_.uploadFrame(chosenSlot, renderB_.mappedData(chosenSlot), renderB_.mappedSize());
-        auto cpuAfterWait = std::chrono::steady_clock::now();
-
-        double waitMs = std::chrono::duration<double, std::milli>(cpuAfterWait - cpuBeforeWait).count();
-
-        presentA_.runComputePass(chosenSlot, chosenFrameId);
-        presentA_.composeAndPresent(chosenSlot);
-
-        mailbox_.markConsumed(chosenFrameId);
-
-        auto qb0 = renderB_.timestamps().readOne(QB_BEGIN_RENDER);
-        auto qb1 = renderB_.timestamps().readOne(QB_END_RENDER);
-
-        if (qb0.available && qb1.available) {
-            uint64_t dt = qb1.value - qb0.value;
-            double renderMs = renderB_.timestamps().ticksToMilliseconds(dt);
-
-            std::cout
-                << "[frame " << chosenFrameId << "] "
-                << "GPU_B_render=" << renderMs << " ms, "
-                << "CPU_copy_B_to_A=" << waitMs << " ms\n";
-        }
-
-        ++frameId;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
-    vkDeviceWaitIdle(deviceA_);
-    vkDeviceWaitIdle(deviceB_);
+  public:
+    Completions(Ring& r, std::vector<Sample>& s) : ring(r), samples(s), observer([this] { observe(); }) {}
+    ~Completions() {
+        submitted.store(UINT32_MAX);
+        submitted.notify_one();
+        observer.join();
+    }
+    void publish(unsigned count) {
+        submitted.store(count);
+        submitted.notify_one();
+    }
+    void wait(unsigned count) {
+        for (;;) {
+            unsigned n = completed.load();
+            if (n == UINT32_MAX)
+                vkCheck(result, "vkWaitForFences observer");
+            if (n >= count)
+                return;
+            completed.wait(n);
+        }
+    }
+};
+
+// Covers exceptional exits and outstanding presentation operations. Never called per frame.
+struct Drain {
+    const Device& b;
+    const Device& a;
+    IFrameTransport& transport;
+    ~Drain() {
+        transport.drain();
+        vkDeviceWaitIdle(b.vk);
+        vkDeviceWaitIdle(a.vk);
+    }
+};
+
+void execute(const Session& session, const Options& o, const Device& b, const Device& a, Report& report) {
+    auto spec = report.spec;
+    auto setup = Clock::now();
+    auto transport = createTransport(b, a, spec, report.backend, o.localOnly);
+    report.scalar("transport_setup_ms", elapsed(setup));
+    report.detail = transport->detail;
+    bool timeline = transport->timeline() && o.sync != "cpu";
+    bool external = !transport->hostCopy() && !transport->timeline() && o.sync != "cpu";
+    if (transport->timeline() ? o.sync == "sync-fd" : o.sync == "timeline")
+        throw std::runtime_error(transport->name + " does not support --sync " + o.sync);
+    if (transport->hostCopy() && o.sync == "sync-fd")
+        throw std::runtime_error("host-visible requires --sync cpu or auto");
+    if (external && (!syncSupport(b.gpu, true) || !syncSupport(a.gpu, false)))
+        throw std::runtime_error("missing SYNC_FD, try --sync cpu for diagnosis");
+    report.sync = timeline ? "timeline" : external ? "sync-fd" : "cpu";
+    Renderer renderer;
+    renderer.init(b, spec);
+    Presentation wsi;
+    if (o.wsi) {
+        wsi.init(a, session, spec);
+        report.detail += std::format(" WSI={}x{}", wsi.size().width, wsi.size().height);
+    }
+    auto usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!localSupport(a.gpu, spec, usage))
+        throw std::runtime_error("unsupported local target on A");
+    Ring ring;
+    for (auto& slot : ring) {
+        slot.b.init(b);
+        slot.a.init(a);
+        slot.local.makeImage(a, spec, usage);
+        if (external)
+            slot.sync.init(b, a);
+        if (o.checksum) {
+            slot.verifyB.makeBuffer(b, spec.bytes(), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, false, nullptr, 0,
+                                    true);
+            slot.verifyA.makeBuffer(a, spec.bytes(), VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, false, nullptr, 0,
+                                    true);
+        }
+    }
+    Drain drain{b, a, *transport};
+    std::vector<Sample> samples(o.frames);
+    Completions completions(ring, samples);
+    auto retire = [&](unsigned n) {
+        auto& slot = ring[n % ringSize];
+        auto& sample = samples[n];
+        auto [render, pack] = slot.b.times();
+        auto [local, blit] = slot.a.times();
+        sample.render = render;
+        sample.pack = pack;
+        sample.local = local;
+        auto [peer, staging] = transport->peerTimes(n % ringSize);
+        sample.peer = peer;
+        sample.staging = staging;
+        if (o.wsi)
+            sample.blit = blit;
+        if (o.checksum)
+            verifyFrame(spec, n + 1, slot.verifyB.mapped, slot.verifyA.mapped);
+    };
+    std::cout << std::format("RUN GPU{} -> GPU{} {} {} {}x{} {} {} {}\n", b.gpu.index, a.gpu.index, transport->name,
+                             report.sync, spec.width, spec.height, spec.name(), report.mode, report.detail)
+              << std::flush;
+    Telemetry counters(b.gpu, a.gpu);
+    double cpuStart = processMs(), prevCpu = cpuStart;
+    Time start = Clock::now(), prev = start;
+    for (unsigned n = 0; n < o.frames; ++n) {
+        if (o.wsi) {
+            glfwPollEvents();
+            if (glfwWindowShouldClose(session.window))
+                throw std::runtime_error("window closed");
+        }
+        unsigned i = n % ringSize;
+        auto& slot = ring[i];
+        auto& sample = samples[n];
+        if (n >= ringSize) {
+            auto before = Clock::now();
+            completions.wait(n - ringSize + 1);
+            sample.backpressure = elapsed(before);
+            retire(n - ringSize);
+        }
+        sample.start = Clock::now();
+        VkCommandBuffer cb = slot.b.begin();
+        VkImage src = renderer.draw(cb, i, n + 1);
+        slot.b.stamp(1);
+        transport->send(cb, i, src, n >= ringSize);
+        slot.b.stamp(2);
+        if (o.checksum)
+            download(cb, src, slot.verifyB.buffer, spec, true);
+        SemaphoreOp ready;
+        if (timeline)
+            ready = transport->rendered(n + 1);
+        else if (external)
+            ready = {slot.sync.signal};
+        slot.b.submit({}, ready);
+        std::array<SemaphoreOp, 2> waits{};
+        unsigned count = 0;
+        auto before = Clock::now();
+        if (external) {
+            slot.sync.forward(b, a);
+            waits[count++] = {slot.sync.wait};
+        } else if (!timeline)
+            vkCheck(slot.b.wait(), "vkWaitForFences B CPU sync");
+        if (transport->timeline()) {
+            transport->peerCopy(i, n + 1, !timeline);
+            if (timeline)
+                waits[count++] = transport->delivered(n + 1);
+        }
+        sample.sync = elapsed(before);
+        if (transport->hostCopy()) {
+            before = Clock::now();
+            transport->bridge(i);
+            sample.copy = elapsed(before);
+        }
+        if (o.wsi) {
+            before = Clock::now();
+            waits[count++] = {wsi.acquire(i)};
+            sample.acquire = elapsed(before);
+        }
+        VkCommandBuffer ca = slot.a.begin();
+        VkImage dst = slot.local.image;
+        imageBarrier(ca, dst, VK_IMAGE_LAYOUT_UNDEFINED, dstLayout, 0, 0, transfer, writeCopy);
+        transport->receive(ca, i, dst);
+        imageBarrier(ca, dst, dstLayout, srcLayout, transfer, writeCopy, transfer, readCopy);
+        slot.a.stamp(1);
+        VkSemaphore finished = o.wsi ? wsi.blit(ca, dst, spec) : VK_NULL_HANDLE;
+        slot.a.stamp(2);
+        if (o.checksum)
+            download(ca, dst, slot.verifyA.buffer, spec, true);
+        slot.a.submit({waits.data(), count}, {finished});
+        completions.publish(n + 1);
+        if (o.wsi) {
+            before = Clock::now();
+            wsi.present();
+            sample.present = elapsed(before);
+        }
+        if (!o.checksum && elapsed(prev) >= 50.) {
+            Time now = Clock::now();
+            double cpu = processMs();
+            sample.cpu = 100 * (cpu - prevCpu) / elapsed(prev, now);
+            prev = now;
+            prevCpu = cpu;
+            sample.bVram = b.vramMiB();
+            sample.aVram = a.vramMiB();
+        }
+    }
+    completions.wait(o.frames);
+    double total = elapsed(start), cpu = processMs() - cpuStart;
+    counters.finish(report);
+    if (transport->name == "cuda-nvlink") {
+        // Counters are global per GPU: NVLink traffic from another process could mask a PCIe fallback.
+        double payload = double(spec.bytes()) * o.frames / 1024;
+        auto tx = report.metrics.find("b_nvlink_tx_kib"), rx = report.metrics.find("a_nvlink_rx_kib");
+        std::string link = "unverified";
+        if (tx != report.metrics.end() && rx != report.metrics.end()) {
+            double least = std::min(tx->second.mean, rx->second.mean);
+            report.scalar("nvlink_payload_ratio", least / payload);
+            link = nvlinkCarried(least, payload) ? "confirmed" : "NOT-CONFIRMED";
+        }
+        report.detail += " run NVLink=" + link;
+        std::cout << std::format("NVLink {} for {:.0f} KiB of frames\n", link, payload);
+    }
+    for (unsigned n = o.frames > ringSize ? o.frames - ringSize : 0; n < o.frames; ++n)
+        retire(n);
+    report.frames = o.frames;
+    if (o.checksum) {
+        std::cout << "PASS " << report.frames << " frames\n";
+        return;
+    }
+    auto& last = samples.back();
+    if (std::isnan(last.cpu)) {
+        last.cpu = 100 * (processMs() - prevCpu) / elapsed(prev);
+        last.bVram = b.vramMiB();
+        last.aVram = a.vramMiB();
+    }
+    aggregate(report, samples, start, total, cpu);
+    for (auto& [name, s] : report.metrics)
+        std::cout << std::format(
+            "  {} n={} mean={:.4f} median={:.4f} p95={:.4f} p99={:.4f} min={:.4f} max={:.4f}\n", name, s.count,
+            s.mean, s.median, s.p95, s.p99, s.minimum, s.maximum);
 }
 
-void App::shutdown() {
-    if (deviceA_) {
-        vkDestroyDevice(deviceA_, nullptr);
-        deviceA_ = VK_NULL_HANDLE;
-    }
-    if (deviceB_) {
-        vkDestroyDevice(deviceB_, nullptr);
-        deviceB_ = VK_NULL_HANDLE;
-    }
+Report describeRun(const Options& o, const Device& b, const Device& a, FrameSpec spec) {
+    Report report;
+    report.spec = spec;
+    report.render = b.gpu.pci.empty() ? b.gpu.uuid : b.gpu.pci;
+    report.present = a.gpu.pci.empty() ? a.gpu.uuid : a.gpu.pci;
+    report.renderUUID = b.gpu.uuid;
+    report.presentUUID = a.gpu.uuid;
+    report.renderDriver = b.gpu.driver;
+    report.presentDriver = a.gpu.driver;
+    report.validation = o.validation;
+    report.sync = o.sync;
+    return report;
+}
 
-    if (surface_) {
-        vkDestroySurfaceKHR(instanceWrap_.instance(), surface_, nullptr);
-        surface_ = VK_NULL_HANDLE;
+bool runRoundTrip(const Session& session, const Options& o, const Device& b, const Device& a,
+                  std::vector<Report>& reports) {
+    auto report = describeRun(o, b, a, o.spec);
+    report.requested = report.backend = "nvlink-round-trip";
+    report.mode = "round-trip";
+    report.sync = "timeline";
+    unsigned errors = session.errors.load();
+    try {
+        roundTrip(b, a, o.roundTrip, o, report);
+        if (session.errors.load() != errors)
+            throw std::runtime_error("validation layer reported errors");
+    } catch (const IntegrityError&) {
+        throw;
+    } catch (const std::runtime_error& e) {
+        report.error = e.what();
+        std::cerr << std::format("FAILED round-trip: {}\n", e.what());
     }
+    reports.push_back(std::move(report));
+    return reports.back().error.empty();
+}
 
-    if (window_) {
-        glfwDestroyWindow(window_);
-        window_ = nullptr;
+bool runCase(const Session& session, const Options& o, const Device& b, const Device& a, FrameSpec spec,
+             std::string_view request, std::vector<Report>& reports) {
+    for (auto backend : backends) {
+        if (request != "auto" && request != backend)
+            continue;
+        if (o.localOnly &&
+            (std::string_view(backend) == "gbm-dmabuf" || std::string_view(backend) == "host-visible"))
+            continue;
+        auto report = describeRun(o, b, a, spec);
+        report.requested = request;
+        report.backend = backend;
+        report.mode = o.wsi ? "wayland-fifo" : "headless";
+        unsigned errors = session.errors.load();
+        std::clog << std::format("SETUP GPU{} -> GPU{} {} {}x{} {}\n", b.gpu.index, a.gpu.index, backend,
+                                 spec.width, spec.height, spec.name());
+        try {
+            execute(session, o, b, a, report);
+            if (session.errors.load() != errors)
+                throw std::runtime_error("validation layer reported errors");
+            reports.push_back(std::move(report));
+            return true;
+        } catch (const IntegrityError&) {
+            throw;
+        } catch (const std::runtime_error& e) {
+            report.error = e.what();
+            std::cerr << std::format("FAILED {}: {}\n", backend, e.what());
+            reports.push_back(std::move(report));
+            if (session.errors.load() != errors)
+                return false;
+        }
     }
+    return false;
+}
+} // namespace
 
-    glfwTerminate();
-    instanceWrap_.destroy();
+int run(Options o) {
+    Session session;
+    session.init(o);
+    auto gpus = GpuSelect::enumerate(session.instance);
+    if (o.probe) {
+        probe(session.instance, gpus, o.spec);
+        return session.errors.load() ? 2 : 0;
+    }
+    auto from = GpuSelect::resolve(gpus, o.render), to = GpuSelect::resolve(gpus, o.present);
+    if (gpus[from].uuid == gpus[to].uuid && !o.sameGpu)
+        throw std::runtime_error("select two different GPUs or use --allow-same-gpu");
+    std::vector<Report> reports;
+    bool ok = true;
+    for (unsigned dir = 0; dir < (o.all ? 2u : 1u); ++dir) {
+        Device b(gpus[from]), a(gpus[to]);
+        b.init(true);
+        a.init(false, session.surface);
+        if (o.roundTrip)
+            ok = runRoundTrip(session, o, b, a, reports);
+        else if (o.all) {
+            for (VkExtent2D size : {VkExtent2D{1920, 1080}, {2560, 1440}, {3840, 2160}}) {
+                FrameSpec spec{size.width, size.height, o.spec.format};
+                bool any = false;
+                for (auto name : backends) {
+                    if (o.backend != "auto" && o.backend != name)
+                        continue;
+                    any |= runCase(session, o, b, a, spec, name, reports);
+                }
+                ok &= any;
+            }
+            std::swap(from, to);
+        } else
+            ok = runCase(session, o, b, a, o.spec, o.backend, reports);
+    }
+    if (o.benchmark) {
+        save(o.output, reports);
+        std::cout << "Reports " << o.output << ".{json,csv}\n";
+    }
+    if (o.validation)
+        std::cout << "Validation errors=" << session.errors.load() << '\n';
+    return ok && !session.errors.load() ? 0 : 2;
 }
