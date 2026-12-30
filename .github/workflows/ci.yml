@@ -1,0 +1,80 @@
+name: Build and test
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vulkan-ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install Arch build tools and Mesa Lavapipe
+        run: |
+          pacman -Syu --noconfirm --needed git cmake ninja gcc pkgconf python \
+            vulkan-headers vulkan-icd-loader vulkan-validation-layers vulkan-swrast \
+            glfw shaderc libdrm mesa
+          pkg-config --atleast-version=3.4 glfw3
+          pkg-config --atleast-version=21.3 gbm
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build shaders and C++ targets, then run CTest
+        run: |
+          for mode in Debug Release; do
+            gbm=OFF
+            if [[ "$mode" == Release ]]; then gbm=ON; fi
+            cmake -S . -B "out/$mode" -G Ninja -DCMAKE_BUILD_TYPE="$mode" \
+              -DBUILD_TESTING=ON -DPOC_ENABLE_GBM="$gbm" \
+              -DPOC_ENABLE_CUDA=OFF -DPOC_ENABLE_NVML=OFF
+            cmake --build "out/$mode" --parallel 2
+            ctest --test-dir "out/$mode" --output-on-failure --no-tests=error --timeout 60
+          done
+      - name: Reject invalid command lines before initializing Vulkan
+        run: |
+          reject() {
+            local expected="$1" output
+            shift
+            if output=$(out/Release/dual-gpu-poc "$@" 2>&1); then
+              echo "Unexpected success for $*"
+              exit 1
+            fi
+            echo "$output"
+            grep -Fq -- "$expected" <<<"$output"
+          }
+          reject 'conflicting modes' --present --headless
+          reject 'invalid backend' --backend invalid
+          reject 'out of range' --frames 0
+          reject 'requires a separate run' --benchmark --checksum
+          reject 'requires a Vulkan exporter' --device-local-only --backend host-visible
+      - name: Verify frame integrity and reports on software Vulkan
+        env:
+          VK_LAYER_VALIDATE_SYNC: '1'
+        run: |
+          set -o pipefail
+          icds=(/usr/share/vulkan/icd.d/lvp*.json)
+          test -f "${icds[0]}"
+          export VK_DRIVER_FILES="${icds[0]}"
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          bin=out/Release/dual-gpu-poc
+          "$bin" --probe
+          # Two logical devices on one CPU driver. No physical peer link is tested.
+          args=(--headless --render-gpu 0 --present-gpu 0 --allow-same-gpu
+                --backend host-visible --width 653 --height 371 --frames 12)
+          for format in rgba8 bgra8 rgb10a2 rgba16f; do
+            "$bin" "${args[@]}" --format "$format" --checksum --validation | tee out/checksum.log
+            grep -Fx 'PASS 12 frames' out/checksum.log
+          done
+          "$bin" "${args[@]}" --format rgba8 --benchmark --output out/smoke
+          python3 scripts/check_reports.py out/smoke.json
